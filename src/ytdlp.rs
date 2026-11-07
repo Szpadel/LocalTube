@@ -13,6 +13,9 @@ const LIBS_DIR: &str = "libs";
 const STREAM_ERROR_MESSAGE: &str = "yt-dlp stream failed; check logs for details";
 /// yt-dlp starts each error report on stderr with this prefix.
 const ERROR_LINE_PREFIX: &str = "ERROR:";
+/// The `ie_key` and `extractor_key` of the yt-dlp extractor for `YouTube`
+/// channel tabs and playlists.
+const YOUTUBE_TAB_EXTRACTOR: &str = "YoutubeTab";
 static CONCURRENCY_SLOTS: OnceLock<TaskSlots> = OnceLock::new();
 
 /// Returns the slots that limit how many yt-dlp tasks run at the same time.
@@ -226,6 +229,8 @@ struct ProbeEntry {
     upload_date: Option<String>,
     uploader: Option<String>,
     extractor_key: Option<String>,
+    /// The extractor for the URL of an unresolved entry in a flat listing.
+    ie_key: Option<String>,
     playlist_count: Option<u64>,
     webpage_url: Option<String>,
     url: Option<String>,
@@ -374,37 +379,30 @@ pub async fn probe_list_metadata(url: &str, mode: ListProbeMode) -> Result<ListP
 
 /// Probes list tabs for the given URL using a flat, tiny request.
 ///
+/// A flat listing reads only the list pages and does not extract the
+/// videos, so it takes seconds also for a large channel. A full listing
+/// shows no additional tabs, because it only resolves the same entries.
+/// Some extractors show tab URLs only in a flat listing.
+///
 /// # Errors
 ///
 /// Returns error if yt-dlp fails or the response parsing fails.
 pub async fn probe_list_tabs(url: &str) -> Result<Vec<SourceListTabOption>> {
     const TAB_PROBE_MAX: usize = 10;
-    let run_probe = |flat: bool| async move {
-        let mut cmd = Command::new(yt_dlp_path());
-        cmd.arg("--dump-single-json")
-            .arg("-I")
-            // Use a small cap to avoid scanning huge lists while still capturing all tabs.
-            .arg(format!("1:{TAB_PROBE_MAX}"))
-            .arg("--simulate")
-            .arg(url);
-        if flat {
-            cmd.arg("--flat-playlist");
-        }
-        let output = cmd.output().await?;
-        let extra = if flat { Some("flat") } else { None };
-        // Small capped probe prevents expanding the entire channel while still exposing tab URLs.
-        ytdlp_debug::log_ytdlp_json("probe_list_tabs", &output.stdout, Some(url), extra).await;
-        let probe: ProbeOutput = parse_stdout_json(&output)?;
-        let entries = flatten_probe_entries(probe.entries);
-        Ok::<_, Error>(extract_list_tabs(&entries))
-    };
-
-    let mut tabs = run_probe(false).await?;
-    if tabs.is_empty() {
-        // Some extractors only expose tab URLs in flat playlist mode.
-        tabs = run_probe(true).await?;
-    }
-    Ok(tabs)
+    let output = Command::new(yt_dlp_path())
+        .arg("--dump-single-json")
+        .arg("--flat-playlist")
+        .arg("-I")
+        // Use a small cap to avoid scanning huge lists while still capturing all tabs.
+        .arg(format!("1:{TAB_PROBE_MAX}"))
+        .arg("--simulate")
+        .arg(url)
+        .output()
+        .await?;
+    ytdlp_debug::log_ytdlp_json("probe_list_tabs", &output.stdout, Some(url), Some("flat")).await;
+    let probe: ProbeOutput = parse_stdout_json(&output)?;
+    let entries = flatten_probe_entries(probe.entries);
+    Ok(extract_list_tabs(&entries))
 }
 
 fn extract_list_tabs(entries: &[ProbeEntry]) -> Vec<SourceListTabOption> {
@@ -434,15 +432,20 @@ fn extract_list_tabs(entries: &[ProbeEntry]) -> Vec<SourceListTabOption> {
     tabs
 }
 
+/// Accepts entries with a known tab URL, and `YouTube` tabs and playlists.
+///
+/// A flat listing shows a channel tab as a resolved playlist and an entry
+/// of a `/playlists` tab as an unresolved URL.
 fn entry_is_tab_candidate(entry: &ProbeEntry, url: &str) -> bool {
-    let known_tab = known_tab_label(url).is_some();
-    if known_tab {
+    if known_tab_label(url).is_some() {
         return true;
     }
-    if matches!(entry.kind.as_deref(), Some("playlist")) {
-        return matches!(entry.extractor_key.as_deref(), Some("YoutubeTab"));
-    }
-    matches!(entry.kind.as_deref(), Some("url") | None) && known_tab
+    let extractor = match entry.kind.as_deref() {
+        Some("playlist") => entry.extractor_key.as_deref(),
+        Some("url") => entry.ie_key.as_deref(),
+        _ => None,
+    };
+    extractor == Some(YOUTUBE_TAB_EXTRACTOR)
 }
 
 fn normalize_tab_url(url: &str) -> String {
@@ -900,6 +903,7 @@ mod tests {
             upload_date: upload_date.map(str::to_string),
             uploader: None,
             extractor_key: None,
+            ie_key: None,
             playlist_count: None,
             webpage_url: None,
             url: None,
@@ -955,6 +959,7 @@ mod tests {
                 upload_date: None,
                 uploader: None,
                 extractor_key: None,
+                ie_key: None,
                 playlist_count: None,
                 webpage_url: Some("https://example.com/other".to_string()),
                 url: None,
@@ -966,6 +971,7 @@ mod tests {
                 upload_date: None,
                 uploader: None,
                 extractor_key: None,
+                ie_key: None,
                 playlist_count: None,
                 webpage_url: Some("https://example.com/videos".to_string()),
                 url: None,
@@ -977,6 +983,23 @@ mod tests {
             vec![SourceListTabOption {
                 url: "https://example.com/videos".to_string(),
                 label: "Videos".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn extract_list_tabs_accepts_flat_youtube_playlist_links() {
+        let json = r#"{"_type":"playlist","entries":[
+            {"_type":"url","ie_key":"YoutubeTab","url":"https://www.youtube.com/playlist?list=PL1","title":"Builds"},
+            {"_type":"url","ie_key":"Youtube","url":"https://www.youtube.com/watch?v=abc","title":"Video"}
+        ]}"#;
+        let probe: ProbeOutput = serde_json::from_str(json).expect("probe json");
+
+        assert_eq!(
+            extract_list_tabs(&flatten_probe_entries(probe.entries)),
+            vec![SourceListTabOption {
+                url: "https://www.youtube.com/playlist?list=PL1".to_string(),
+                label: "Builds".to_string(),
             }]
         );
     }
