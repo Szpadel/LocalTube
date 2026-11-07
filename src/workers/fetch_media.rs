@@ -6,6 +6,7 @@ use tracing::{error, info};
 
 use crate::job_tracking::{manager::register_download_task, task::ActiveTask};
 use crate::services::retry::RetryScheduler;
+use crate::workers::download_queue::DownloadQueue;
 
 const RETRY_DELAY: Duration = Duration::from_mins(5);
 
@@ -24,6 +25,14 @@ impl BackgroundWorker<FetchMediaWorkerArgs> for FetchMediaWorker {
         Self { ctx: ctx.clone() }
     }
     async fn perform(&self, args: FetchMediaWorkerArgs) -> Result<()> {
+        let Some(_admitted) = DownloadQueue::global().admit(args.media_id) else {
+            info!(
+                media_id = args.media_id,
+                "Merged download request into the admitted download of the media"
+            );
+            return Ok(());
+        };
+
         // Store ActiveTask (not queued)
         let mut task: Option<ActiveTask> = None;
 
@@ -130,6 +139,10 @@ impl BackgroundWorker<FetchMediaWorkerArgs> for FetchMediaWorker {
 }
 
 fn schedule_media_retry(ctx: AppContext, media_id: i32) {
+    let Some(retry) = DownloadQueue::global().reserve_retry(media_id) else {
+        info!(media_id, "A retry of the media download is pending already");
+        return;
+    };
     info!(media_id, "Rescheduling media download in 5 minutes");
 
     let check_ctx = ctx.clone();
@@ -147,13 +160,80 @@ fn schedule_media_retry(ctx: AppContext, media_id: i32) {
                 Ok(media.is_some_and(|m| m.media_path.is_none()))
             }
         },
-        move || {
-            let ctx = action_ctx.clone();
-            async move {
-                FetchMediaWorker::perform_later(&ctx, FetchMediaWorkerArgs { media_id })
-                    .await
-                    .map(|_| ())
-            }
+        move || async move {
+            // The job can fail, and then it must be able to schedule the
+            // next retry.
+            drop(retry);
+            FetchMediaWorker::perform_later(&action_ctx, FetchMediaWorkerArgs { media_id })
+                .await
+                .map(|_| ())
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FetchMediaWorker, FetchMediaWorkerArgs};
+    use crate::{
+        app::App,
+        models::{_entities, medias::MediaMetadata, sources::SourceMetadata},
+        workers::download_queue::DownloadQueue,
+    };
+    use loco_rs::{bgworker::BackgroundWorker, testing::prelude::*};
+    use sea_orm::{ActiveModelTrait, Set};
+    use serial_test::serial;
+
+    #[tokio::test]
+    #[serial]
+    async fn download_request_merges_into_admitted_download_of_same_media() {
+        let boot = boot_test_with_create_db::<App>().await.unwrap();
+        let source_metadata = SourceMetadata {
+            uploader: "Uploader".to_string(),
+            items: 0,
+            source_provider: "Youtube".to_string(),
+            list_kind: None,
+            list_count: None,
+            list_order: None,
+            list_tab: None,
+            list_tabs: None,
+        };
+        let source = _entities::sources::ActiveModel {
+            url: Set("https://example.com/channel".to_string()),
+            fetch_last_days: Set(7),
+            refresh_frequency: Set(24),
+            sponsorblock: Set(String::new()),
+            metadata: Set(Some(serde_json::to_value(source_metadata).unwrap())),
+            ..Default::default()
+        }
+        .insert(&boot.app_context.db)
+        .await
+        .expect("source should be inserted");
+        // A download of this URL fails at once, before yt-dlp starts.
+        let media_metadata = MediaMetadata {
+            title: "Video".to_string(),
+            description: None,
+            duration: 60,
+            extractor_key: "Youtube".to_string(),
+            original_url: "not a web url".to_string(),
+            timestamp: 0,
+        };
+        let media = _entities::medias::ActiveModel {
+            url: Set(media_metadata.original_url.clone()),
+            source_id: Set(source.id),
+            metadata: Set(Some(serde_json::to_value(media_metadata).unwrap())),
+            ..Default::default()
+        }
+        .insert(&boot.app_context.db)
+        .await
+        .expect("media should be inserted");
+        let _admitted = DownloadQueue::global()
+            .admit(media.id)
+            .expect("no download of the new media is admitted");
+
+        let result = FetchMediaWorker::build(&boot.app_context)
+            .perform(FetchMediaWorkerArgs { media_id: media.id })
+            .await;
+
+        assert!(result.is_ok(), "the request must merge: {result:?}");
+    }
 }

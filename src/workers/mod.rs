@@ -1,3 +1,4 @@
+pub mod download_queue;
 pub mod downloader;
 
 pub mod fetch_media;
