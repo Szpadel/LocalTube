@@ -3,6 +3,7 @@ use loco_rs::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::OnceLock;
@@ -119,6 +120,34 @@ pub async fn update_yt_dlp() -> Result<String> {
 /// Runs `--update` on a staged copy of the yt-dlp binary at `installed` and
 /// renames the copy over `installed`. See [`update_yt_dlp`].
 async fn update_binary_atomically(installed: &Path) -> Result<String> {
+    replace_with_updated_copy(installed, |staged| async move {
+        // When shutdown cancels this future, the update must stop too.
+        // Otherwise it continues to change the staged copy after the app
+        // stops.
+        let output = Command::new(&staged)
+            .arg("--update")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| {
+                Error::string(&format!("Failed to start {}: {error}", staged.display()))
+            })?;
+        update_outcome(&output)
+    })
+    .await
+}
+
+/// Copies `installed` to a staged file and lets `update` change the staged
+/// file. Renames the staged file over `installed` only when `update`
+/// succeeds, and returns the result of `update`.
+async fn replace_with_updated_copy<Update, UpdateFuture>(
+    installed: &Path,
+    update: Update,
+) -> Result<String>
+where
+    Update: FnOnce(PathBuf) -> UpdateFuture,
+    UpdateFuture: Future<Output = Result<String>>,
+{
     let staged = installed.with_extension("staged");
     tokio::fs::copy(installed, &staged).await.map_err(|error| {
         Error::string(&format!(
@@ -128,22 +157,7 @@ async fn update_binary_atomically(installed: &Path) -> Result<String> {
         ))
     })?;
 
-    // When shutdown cancels this future, the update must stop too. Otherwise
-    // it continues to change the staged copy after the app stops.
-    let output = Command::new(&staged)
-        .arg("--update")
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| {
-            Error::string(&format!("Failed to start {}: {error}", staged.display()))
-        })?;
-    if !output.status.success() {
-        return Err(Error::string(&format!(
-            "yt-dlp update failed {}",
-            describe_run(&output)
-        )));
-    }
+    let summary = update(staged.clone()).await?;
 
     tokio::fs::rename(&staged, installed)
         .await
@@ -154,6 +168,21 @@ async fn update_binary_atomically(installed: &Path) -> Result<String> {
                 installed.display()
             ))
         })?;
+    Ok(summary)
+}
+
+/// Returns the last stdout line of a successful `yt-dlp --update` run.
+///
+/// # Errors
+///
+/// Returns an error with [`describe_run`] when the run failed.
+fn update_outcome(output: &Output) -> Result<String> {
+    if !output.status.success() {
+        return Err(Error::string(&format!(
+            "yt-dlp update failed {}",
+            describe_run(output)
+        )));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(stdout.lines().last().unwrap_or_default().to_string())
 }
@@ -824,13 +853,13 @@ pub async fn download_media(
 mod tests {
     use super::{
         detect_list_order, extract_list_tabs, flatten_probe_entries, parse_list_entry,
-        parse_stdout_json, stream_entries_of, stream_should_fail, update_binary_atomically,
-        ListEntry, ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder, SourceListTabOption,
+        parse_stdout_json, replace_with_updated_copy, stream_entries_of, stream_should_fail,
+        update_outcome, ListEntry, ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder,
+        SourceListTabOption,
     };
     use loco_rs::Error;
-    use serial_test::serial;
-    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
-    use std::path::{Path, PathBuf};
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
     use std::process::{ExitStatus, Output};
 
     /// Temporary directory that is removed when the value is dropped.
@@ -851,12 +880,6 @@ mod tests {
         }
     }
 
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script should be written");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .expect("script should be made executable");
-    }
-
     #[tokio::test]
     async fn list_stream_reports_start_failure_as_error() {
         let start_failure = Err(Error::string("Failed to start libs/yt-dlp: not found"));
@@ -875,63 +898,80 @@ mod tests {
         );
     }
 
-    // The tests below start processes, so they are serial. A process start in
-    // a parallel test can inherit the write handle of a new script for a
-    // moment, and then the start of that script fails.
     #[tokio::test]
-    #[serial]
     async fn failed_update_keeps_installed_binary() {
         let scratch = ScratchDir::new();
         let installed = scratch.0.join("yt-dlp");
-        write_script(
-            &installed,
-            "echo 'ERROR: Unable to obtain version info' >&2\nexit 100",
-        );
-        let installed_before = std::fs::read(&installed).expect("binary should be readable");
+        std::fs::write(&installed, "old release").expect("binary should be written");
 
-        let error = update_binary_atomically(&installed)
-            .await
-            .expect_err("update must fail")
+        let error = replace_with_updated_copy(&installed, |staged| async move {
+            std::fs::write(staged, "partial release").expect("staged copy should be written");
+            Err(Error::string("yt-dlp update failed (exit status: 100)"))
+        })
+        .await
+        .expect_err("update must fail")
+        .to_string();
+
+        assert_eq!(error, "yt-dlp update failed (exit status: 100)");
+        assert_eq!(
+            std::fs::read_to_string(&installed).expect("binary should be readable"),
+            "old release"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_update_replaces_installed_binary() {
+        let scratch = ScratchDir::new();
+        let installed = scratch.0.join("yt-dlp");
+        std::fs::write(&installed, "old release").expect("binary should be written");
+
+        let summary = replace_with_updated_copy(&installed, |staged| async move {
+            let copy = std::fs::read_to_string(&staged).expect("staged copy should be readable");
+            assert_eq!(copy, "old release", "the update must start from a copy");
+            std::fs::write(staged, "new release").expect("staged copy should be written");
+            Ok("Updated yt-dlp to stable@2026.08.19 from yt-dlp/yt-dlp".to_string())
+        })
+        .await
+        .expect("update must succeed");
+
+        assert_eq!(
+            summary,
+            "Updated yt-dlp to stable@2026.08.19 from yt-dlp/yt-dlp"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&installed).expect("binary should be readable"),
+            "new release"
+        );
+        assert!(!installed.with_extension("staged").exists());
+    }
+
+    #[test]
+    fn update_outcome_reports_error_lines_of_failed_update() {
+        let run = finished_run(100, "", "ERROR: Unable to obtain version info\n");
+
+        let error = update_outcome(&run)
+            .expect_err("a failed update must be an error")
             .to_string();
 
         assert_eq!(
             error,
             "yt-dlp update failed (exit status: 100) ERROR: Unable to obtain version info"
         );
-        assert_eq!(
-            std::fs::read(&installed).expect("binary should be readable"),
-            installed_before
-        );
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn successful_update_replaces_installed_binary() {
-        let scratch = ScratchDir::new();
-        let installed = scratch.0.join("yt-dlp");
-        // Like `yt-dlp --update`, the script replaces its own file with the new release.
-        write_script(
-            &installed,
-            "printf '#!/bin/sh\\necho 2026.08.19\\n' > \"$0.new\"\n\
-             chmod 755 \"$0.new\"\n\
-             mv \"$0.new\" \"$0\"\n\
-             echo 'Updated yt-dlp to stable@2026.08.19 from yt-dlp/yt-dlp'",
+    #[test]
+    fn update_outcome_returns_last_line_of_successful_update() {
+        let run = finished_run(
+            0,
+            "Updating to stable@2026.08.19 from yt-dlp/yt-dlp ...\n\
+             Updated yt-dlp to stable@2026.08.19 from yt-dlp/yt-dlp\n",
+            "",
         );
-
-        let result = update_binary_atomically(&installed)
-            .await
-            .expect("update must succeed");
-        let version = tokio::process::Command::new(&installed)
-            .output()
-            .await
-            .expect("updated binary should run");
 
         assert_eq!(
-            result,
+            update_outcome(&run).expect("a successful update must succeed"),
             "Updated yt-dlp to stable@2026.08.19 from yt-dlp/yt-dlp"
         );
-        assert_eq!(String::from_utf8_lossy(&version.stdout), "2026.08.19\n");
-        assert!(!installed.with_extension("staged").exists());
     }
 
     #[test]
