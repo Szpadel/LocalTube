@@ -1,10 +1,9 @@
-use crate::ytdlp_debug;
+use crate::{job_tracking::slots::TaskSlots, ytdlp_debug};
 use loco_rs::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Arc, OnceLock};
-use tokio::sync::Semaphore;
+use std::sync::OnceLock;
 use tokio::{io::AsyncBufReadExt, process::Command};
 use tokio_process_terminate::TerminateExt;
 use tracing::{info, warn};
@@ -14,11 +13,14 @@ const LIBS_DIR: &str = "libs";
 const STREAM_ERROR_MESSAGE: &str = "yt-dlp stream failed; check logs for details";
 /// yt-dlp starts each error report on stderr with this prefix.
 const ERROR_LINE_PREFIX: &str = "ERROR:";
-static CONCURRENCY_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static CONCURRENCY_SLOTS: OnceLock<TaskSlots> = OnceLock::new();
 
-pub fn ytdtp_concurrency() -> &'static Arc<Semaphore> {
+/// Returns the slots that limit how many yt-dlp tasks run at the same time.
+///
+/// `LOCALTUBE_YTDLP_CONCURRENCY` sets the limit: 1 to 8, default 4.
+pub fn ytdlp_concurrency() -> &'static TaskSlots {
     const ENV_CONCURRENCY: &str = "LOCALTUBE_YTDLP_CONCURRENCY";
-    CONCURRENCY_SEMAPHORE.get_or_init(|| {
+    CONCURRENCY_SLOTS.get_or_init(|| {
         let concurrency = std::env::var(ENV_CONCURRENCY)
             .ok()
             .and_then(|v| {
@@ -43,7 +45,7 @@ pub fn ytdtp_concurrency() -> &'static Arc<Semaphore> {
 
         info!("yt-dlp concurrency: {}", limited_concurrency);
 
-        Arc::new(Semaphore::new(limited_concurrency))
+        TaskSlots::new(limited_concurrency)
     })
 }
 

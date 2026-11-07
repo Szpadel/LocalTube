@@ -319,11 +319,9 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
                 // Register task as Queued
                 let queued = register_refresh_task(task_title);
 
-                // Acquire semaphore and transition to Active
-                // This is where the task actually waits if semaphore is full!
-                let active = queued
-                    .start(crate::ytdlp::ytdtp_concurrency().clone())
-                    .await;
+                // Take a task slot and transition to Active
+                // This is where the task actually waits if all slots are taken!
+                let active = queued.start(crate::ytdlp::ytdlp_concurrency()).await;
                 active.update_status("Fetching channel metadata...".to_string());
 
                 task = Some(active);

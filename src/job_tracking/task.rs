@@ -1,8 +1,9 @@
+use crate::job_tracking::{
+    manager::TaskManager,
+    slots::{TaskSlot, TaskSlots},
+};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-
-use crate::job_tracking::manager::TaskManager;
+use std::time::Instant;
 
 pub type TaskId = String;
 
@@ -58,12 +59,13 @@ pub struct TaskUpdate {
 #[derive(Debug)]
 pub struct QueuedTask {
     pub(crate) inner: Task,
+    pub(crate) task_type: TaskType,
 }
 
 #[derive(Debug)]
 pub struct ActiveTask {
     pub(crate) inner: Task,
-    pub(crate) _permit: OwnedSemaphorePermit,
+    pub(crate) _slot: TaskSlot,
 }
 
 /// RAII Task handle - automatically completes the task when dropped.
@@ -145,20 +147,16 @@ impl QueuedTask {
         self.inner.update_title(title);
     }
 
-    /// Transition to active state by acquiring semaphore permit.
-    /// This is where the task actually waits if semaphore is full.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the semaphore acquisition fails unexpectedly.
-    pub async fn start(self, sem: Arc<Semaphore>) -> ActiveTask {
-        let permit = sem.acquire_owned().await.unwrap();
+    /// Transition to active state by taking a slot from `slots`.
+    /// This is where the task actually waits if all slots are taken.
+    pub async fn start(self, slots: &TaskSlots) -> ActiveTask {
+        let slot = slots.acquire(&self.task_type).await;
 
         self.inner.manager.mark_task_started(&self.inner.id);
 
         ActiveTask {
             inner: self.inner,
-            _permit: permit,
+            _slot: slot,
         }
     }
 }

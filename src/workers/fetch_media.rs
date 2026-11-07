@@ -66,11 +66,9 @@ impl BackgroundWorker<FetchMediaWorkerArgs> for FetchMediaWorker {
             // Register task as Queued
             let queued = register_download_task(metadata.title.clone());
 
-            // Acquire semaphore and transition to Active
-            // This is where the task actually waits if semaphore is full!
-            let active = queued
-                .start(crate::ytdlp::ytdtp_concurrency().clone())
-                .await;
+            // Take a task slot and transition to Active
+            // This is where the task actually waits if all slots are taken!
+            let active = queued.start(crate::ytdlp::ytdlp_concurrency()).await;
             active.update_status("Downloading...".to_string());
 
             task = Some(active);

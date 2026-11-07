@@ -85,7 +85,7 @@ impl TaskManager {
         let id = uuid::Uuid::new_v4().to_string();
         let task = TaskStatus {
             id: id.clone(),
-            task_type,
+            task_type: task_type.clone(),
             title,
             created_at: Instant::now(),
             state: TaskState::Queued,
@@ -99,6 +99,7 @@ impl TaskManager {
         self.broadcast_update();
         QueuedTask {
             inner: Task::new(id, self.clone()),
+            task_type,
         }
     }
 
