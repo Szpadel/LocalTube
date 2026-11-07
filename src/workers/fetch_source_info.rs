@@ -5,7 +5,6 @@ use tracing::{error, info, warn};
 
 use crate::{
     job_tracking::{manager::register_refresh_task, task::ActiveTask},
-    models::medias::MediaMetadata,
     workers::fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
     ytdlp::{self, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder},
 };
@@ -256,6 +255,192 @@ async fn cleanup_out_of_window_media(
     Ok(())
 }
 
+/// A source after its metadata refresh.
+struct ProbedSource {
+    metadata: SourceMetadata,
+    /// The list that the refresh scans: the source URL or its selected tab.
+    list_url: String,
+}
+
+/// Probes the list behind `source`, saves the new source metadata, and
+/// returns it.
+#[allow(clippy::too_many_lines)]
+async fn update_source_metadata(
+    db: &DatabaseConnection,
+    source: &crate::models::_entities::sources::Model,
+) -> Result<ProbedSource> {
+    let existing_metadata = source.get_metadata();
+    let list_tabs = match probe_list_tabs(&source.url).await {
+        Ok(tabs) => tabs,
+        Err(err) => {
+            // Tab probing is best-effort; preserve prior tabs on transient failures.
+            warn!(error = %err, "failed to probe list tabs");
+            existing_metadata
+                .as_ref()
+                .and_then(|m| m.list_tabs.clone())
+                .unwrap_or_default()
+        }
+    };
+    let has_tabs = !list_tabs.is_empty();
+    let url_tab_option = list_tabs
+        .iter()
+        .find(|tab| normalize_tab_value(&tab.url) == normalize_tab_value(&source.url))
+        .map(|tab| tab.url.clone());
+    let source_url_matches_tab = url_tab_option.is_some();
+    let url_tab = url_tab_option;
+    // Only reuse a stored tab when it still matches the current source URL.
+    let stored_tab = existing_metadata
+        .as_ref()
+        .and_then(|m| m.list_tab.clone())
+        .filter(|tab| tab_matches_source(tab, &source.url));
+    let selected_tab = if has_tabs {
+        let resolved_tab = resolve_selected_tab(existing_metadata.as_ref(), &list_tabs);
+        let default_tab = list_tabs.first().map(|tab| tab.url.clone());
+        match (resolved_tab, url_tab.clone(), default_tab) {
+            (Some(stored), _, _) => Some(stored),
+            (None, Some(url), _) => Some(url),
+            (None, None, Some(first)) => Some(first),
+            (None, None, None) => None,
+        }
+    } else {
+        stored_tab.clone()
+    };
+    // Avoid reusing cached counts/order when the effective tab changed.
+    let tab_changed = selected_tab.as_ref().map(|tab| normalize_tab_value(tab))
+        != stored_tab.as_ref().map(|tab| normalize_tab_value(tab));
+    let list_tabs = if has_tabs { Some(list_tabs) } else { None };
+    let list_tab = if has_tabs {
+        selected_tab.clone()
+    } else {
+        stored_tab
+    };
+    let effective_url = match selected_tab.as_ref() {
+        Some(selected)
+            if source_url_matches_tab
+                && normalize_tab_value(selected) == normalize_tab_value(&source.url) =>
+        {
+            // Preserve query/fragment for tabbed URLs while storing canonical tab.
+            source.url.clone()
+        }
+        Some(selected) => selected.clone(),
+        None => source.url.clone(),
+    };
+    let probe_mode = probe_mode_for(existing_metadata.as_ref());
+    // Delegate list detection to yt-dlp so all providers stay supported.
+    let probe = probe_list_metadata(&effective_url, probe_mode)
+        .await
+        .map_err(|e| Error::string(&format!("Failed to probe source metadata: {e}")))?;
+    let list_kind = Some(probe.list_kind);
+    let mut list_count = probe.list_count.or_else(|| {
+        if tab_changed {
+            None
+        } else {
+            existing_metadata.as_ref().and_then(|m| m.list_count)
+        }
+    });
+    if has_tabs && selected_tab.is_none() {
+        // Tab containers report the number of tabs, not the number of videos.
+        list_count = None;
+    }
+    // Once order is known, keep it stable across refreshes.
+    let list_order = probe.list_order.or_else(|| {
+        if tab_changed {
+            None
+        } else {
+            existing_metadata
+                .as_ref()
+                .and_then(|m| m.list_order.clone())
+        }
+    });
+    let uploader = probe
+        .uploader
+        .or_else(|| existing_metadata.as_ref().map(|m| m.uploader.clone()))
+        .unwrap_or_else(|| source.url.clone());
+    let source_provider = probe
+        .source_provider
+        .or_else(|| {
+            existing_metadata
+                .as_ref()
+                .map(|m| m.source_provider.clone())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    // For single videos, enforce a count of 1 to keep UI consistent.
+    let items = match list_kind {
+        Some(SourceListKind::Video) => 1,
+        Some(SourceListKind::List) => list_count
+            .or_else(|| {
+                if tab_changed || (has_tabs && selected_tab.is_none()) {
+                    Some(0)
+                } else {
+                    existing_metadata.as_ref().map(|m| m.items)
+                }
+            })
+            .unwrap_or(0),
+        None => existing_metadata.as_ref().map_or(0, |m| m.items),
+    };
+
+    let source_metadata = SourceMetadata {
+        uploader,
+        items,
+        source_provider,
+        list_kind,
+        list_count,
+        list_order,
+        list_tab,
+        list_tabs,
+    };
+
+    let source_update = SourceActiveModel {
+        id: Set(source.id),
+        metadata: Set(Some(
+            serde_json::to_value(source_metadata.clone())
+                .map_err(|_| Error::string("Failed to serialize source metadata"))?,
+        )),
+        ..Default::default()
+    };
+    crate::models::sources::Sources::update(source_update)
+        .exec(db)
+        .await?;
+
+    Ok(ProbedSource {
+        metadata: source_metadata,
+        list_url: effective_url,
+    })
+}
+
+async fn find_source(
+    db: &DatabaseConnection,
+    source_id: i32,
+) -> Result<Option<crate::models::_entities::sources::Model>> {
+    Ok(crate::models::sources::Sources::find_by_id(source_id)
+        .one(db)
+        .await
+        .map_err(Box::from)?)
+}
+
+fn refresh_task_title(source: &crate::models::_entities::sources::Model) -> String {
+    format!(
+        "Refreshing {}",
+        source
+            .get_metadata()
+            .map_or_else(|| source.url.clone(), |m| m.uploader.clone())
+    )
+}
+
+fn refresh_failure_message(error: &Error) -> String {
+    match error {
+        Error::Message(msg) => msg.clone(),
+        _ => format!(
+            "Source refresh failed: {}",
+            error
+                .to_string()
+                .split('\n')
+                .next()
+                .unwrap_or("Unknown error")
+        ),
+    }
+}
+
 pub struct FetchSourceInfoWorker {
     pub ctx: AppContext,
 }
@@ -286,6 +471,102 @@ impl FetchSourceInfoWorker {
         Self::perform_later(ctx, FetchSourceInfoWorkerArgs { source_id }).await?;
         Ok(())
     }
+
+    /// Refreshes the source metadata and syncs the media of the source.
+    async fn refresh(
+        &self,
+        source: &crate::models::_entities::sources::Model,
+        task: &ActiveTask,
+    ) -> Result<()> {
+        info!("Fetching source info for {}", source.url);
+
+        task.update_status("Fetching channel metadata...".to_string());
+        let probed = update_source_metadata(&self.ctx.db, source).await?;
+
+        task.update_status("Fetching video list...".to_string());
+        let fetch_before_timestamp = chrono::Utc::now()
+            .checked_sub_signed(chrono::Duration::days(i64::from(source.fetch_last_days)))
+            .unwrap()
+            .timestamp();
+        self.sync_media_list(source, &probed, fetch_before_timestamp, task)
+            .await?;
+
+        task.update_status("Cleaning up old videos...".to_string());
+        cleanup_out_of_window_media(
+            &self.ctx.db,
+            source.id,
+            fetch_before_timestamp,
+            &probed.metadata.uploader,
+        )
+        .await?;
+
+        let source_update = SourceActiveModel {
+            id: Set(source.id),
+            last_refreshed_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        };
+        crate::models::sources::Sources::update(source_update)
+            .exec(&self.ctx.db)
+            .await?;
+
+        info!("{}: Finished source reindex", probed.metadata.uploader);
+        Ok(())
+    }
+
+    /// Scans the media list of the source. Syncs each scanned item in the
+    /// fetch window and queues the downloads that the items need.
+    async fn sync_media_list(
+        &self,
+        source: &crate::models::_entities::sources::Model,
+        probed: &ProbedSource,
+        fetch_before_timestamp: i64,
+        task: &ActiveTask,
+    ) -> Result<()> {
+        let metadata = &probed.metadata;
+        let should_stop_early = should_stop_early(metadata.list_kind.as_ref(), metadata.list_count);
+        let order_known = metadata.list_order.is_some();
+        let stream_order =
+            stream_order_for(metadata.list_kind.as_ref(), metadata.list_order.as_ref());
+        let mut media_stream = stream_media_list(&probed.list_url, stream_order).await;
+        let mut media_count = 0;
+        let mut saw_newer_item = false;
+
+        while let Some(item) = media_stream.recv().await {
+            let item = item?;
+            media_count += 1;
+            task.update_status(format!("Processing video {} ({})", media_count, item.title));
+            info!(
+                "{}: Fetching media info for {}",
+                &metadata.uploader, &item.title
+            );
+            if item.timestamp >= fetch_before_timestamp {
+                saw_newer_item = true;
+            }
+            if should_stop_early
+                && item.timestamp < fetch_before_timestamp
+                && (order_known || saw_newer_item)
+            {
+                // For unknown order, avoid stopping before we see any recent items.
+                break;
+            }
+
+            // Correctness lives in the age gate below; early stop is only a scan
+            // optimization when list ordering is known or inferred.
+            let download_media_id = sync_media_item(
+                &self.ctx.db,
+                source.id,
+                &metadata.uploader,
+                item.into(),
+                fetch_before_timestamp,
+            )
+            .await?;
+            if let Some(media_id) = download_media_id {
+                FetchMediaWorker::perform_later(&self.ctx, FetchMediaWorkerArgs { media_id })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -293,298 +574,25 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
     fn build(ctx: &AppContext) -> Self {
         Self { ctx: ctx.clone() }
     }
-    #[allow(clippy::too_many_lines)]
+
     async fn perform(&self, args: FetchSourceInfoWorkerArgs) -> Result<()> {
-        // Store ActiveTask (not queued)
-        let mut task: Option<ActiveTask> = None;
+        let Some(source) = find_source(&self.ctx.db, args.source_id).await? else {
+            return Ok(());
+        };
 
-        // Try to execute the source info fetching operation
-        let result = async {
-            let source = crate::models::sources::Sources::find_by_id(args.source_id)
-                .one(&self.ctx.db)
-                .await
-                .map_err(Box::from)?;
+        // Take a task slot and transition to Active
+        // This is where the task actually waits if all slots are taken!
+        let queued = register_refresh_task(refresh_task_title(&source));
+        let task = queued.start(ytdlp::ytdlp_concurrency()).await;
 
-            if let Some(source) = source {
-                info!("Fetching source info for {}", source.url);
-
-                // Register the task with the TaskManager
-                let task_title = format!(
-                    "Refreshing {}",
-                    source
-                        .get_metadata()
-                        .map_or_else(|| source.url.clone(), |m| m.uploader.clone())
-                );
-
-                // Register task as Queued
-                let queued = register_refresh_task(task_title);
-
-                // Take a task slot and transition to Active
-                // This is where the task actually waits if all slots are taken!
-                let active = queued.start(crate::ytdlp::ytdlp_concurrency()).await;
-                active.update_status("Fetching channel metadata...".to_string());
-
-                task = Some(active);
-
-                let existing_metadata = source.get_metadata();
-                let list_tabs = match probe_list_tabs(&source.url).await {
-                    Ok(tabs) => tabs,
-                    Err(err) => {
-                        // Tab probing is best-effort; preserve prior tabs on transient failures.
-                        warn!(error = %err, "failed to probe list tabs");
-                        existing_metadata
-                            .as_ref()
-                            .and_then(|m| m.list_tabs.clone())
-                            .unwrap_or_default()
-                    }
-                };
-                let has_tabs = !list_tabs.is_empty();
-                let url_tab_option = list_tabs
-                    .iter()
-                    .find(|tab| normalize_tab_value(&tab.url) == normalize_tab_value(&source.url))
-                    .map(|tab| tab.url.clone());
-                let source_url_matches_tab = url_tab_option.is_some();
-                let url_tab = url_tab_option;
-                // Only reuse a stored tab when it still matches the current source URL.
-                let stored_tab = existing_metadata
-                    .as_ref()
-                    .and_then(|m| m.list_tab.clone())
-                    .filter(|tab| tab_matches_source(tab, &source.url));
-                let selected_tab = if has_tabs {
-                    let resolved_tab = resolve_selected_tab(existing_metadata.as_ref(), &list_tabs);
-                    let default_tab = list_tabs.first().map(|tab| tab.url.clone());
-                    match (resolved_tab, url_tab.clone(), default_tab) {
-                        (Some(stored), _, _) => Some(stored),
-                        (None, Some(url), _) => Some(url),
-                        (None, None, Some(first)) => Some(first),
-                        (None, None, None) => None,
-                    }
-                } else {
-                    stored_tab.clone()
-                };
-                // Avoid reusing cached counts/order when the effective tab changed.
-                let tab_changed = selected_tab.as_ref().map(|tab| normalize_tab_value(tab))
-                    != stored_tab.as_ref().map(|tab| normalize_tab_value(tab));
-                let list_tabs = if has_tabs { Some(list_tabs) } else { None };
-                let list_tab = if has_tabs {
-                    selected_tab.clone()
-                } else {
-                    stored_tab
-                };
-                let effective_url = match selected_tab.as_ref() {
-                    Some(selected)
-                        if source_url_matches_tab
-                            && normalize_tab_value(selected)
-                                == normalize_tab_value(&source.url) =>
-                    {
-                        // Preserve query/fragment for tabbed URLs while storing canonical tab.
-                        source.url.clone()
-                    }
-                    Some(selected) => selected.clone(),
-                    None => source.url.clone(),
-                };
-                let probe_mode = probe_mode_for(existing_metadata.as_ref());
-                // Delegate list detection to yt-dlp so all providers stay supported.
-                let probe = probe_list_metadata(&effective_url, probe_mode)
-                    .await
-                    .map_err(|e| Error::string(&format!("Failed to probe source metadata: {e}")))?;
-                let list_kind = Some(probe.list_kind);
-                let mut list_count = probe.list_count.or_else(|| {
-                    if tab_changed {
-                        None
-                    } else {
-                        existing_metadata.as_ref().and_then(|m| m.list_count)
-                    }
-                });
-                if has_tabs && selected_tab.is_none() {
-                    // Tab containers report the number of tabs, not the number of videos.
-                    list_count = None;
-                }
-                // Once order is known, keep it stable across refreshes.
-                let list_order = probe.list_order.or_else(|| {
-                    if tab_changed {
-                        None
-                    } else {
-                        existing_metadata
-                            .as_ref()
-                            .and_then(|m| m.list_order.clone())
-                    }
-                });
-                let order_known = list_order.is_some();
-                let uploader = probe
-                    .uploader
-                    .or_else(|| existing_metadata.as_ref().map(|m| m.uploader.clone()))
-                    .unwrap_or_else(|| source.url.clone());
-                let source_provider = probe
-                    .source_provider
-                    .or_else(|| {
-                        existing_metadata
-                            .as_ref()
-                            .map(|m| m.source_provider.clone())
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-                // For single videos, enforce a count of 1 to keep UI consistent.
-                let items = match list_kind {
-                    Some(SourceListKind::Video) => 1,
-                    Some(SourceListKind::List) => list_count
-                        .or_else(|| {
-                            if tab_changed || (has_tabs && selected_tab.is_none()) {
-                                Some(0)
-                            } else {
-                                existing_metadata.as_ref().map(|m| m.items)
-                            }
-                        })
-                        .unwrap_or(0),
-                    None => existing_metadata.as_ref().map_or(0, |m| m.items),
-                };
-
-                let source_metadata = SourceMetadata {
-                    uploader,
-                    items,
-                    source_provider,
-                    list_kind,
-                    list_count,
-                    list_order,
-                    list_tab,
-                    list_tabs,
-                };
-
-                let source_update = SourceActiveModel {
-                    id: Set(source.id),
-                    metadata: Set(Some(
-                        serde_json::to_value(source_metadata.clone())
-                            .map_err(|_| Error::string("Failed to serialize source metadata"))?,
-                    )),
-                    ..Default::default()
-                };
-                crate::models::sources::Sources::update(source_update)
-                    .exec(&self.ctx.db)
-                    .await?;
-
-                if let Some(task) = &task {
-                    task.update_status("Fetching video list...".to_string());
-                }
-
-                let fetch_before_timestamp = chrono::Utc::now()
-                    .checked_sub_signed(chrono::Duration::days(i64::from(source.fetch_last_days)))
-                    .unwrap()
-                    .timestamp();
-
-                let should_stop_early = should_stop_early(
-                    source_metadata.list_kind.as_ref(),
-                    source_metadata.list_count,
-                );
-                let stream_order = stream_order_for(
-                    source_metadata.list_kind.as_ref(),
-                    source_metadata.list_order.as_ref(),
-                );
-                let mut media_stream = stream_media_list(&effective_url, stream_order).await;
-                let mut media_count = 0;
-                let mut saw_newer_item = false;
-
-                while let Some(item) = media_stream.recv().await {
-                    let metadata = match item {
-                        Ok(metadata) => metadata,
-                        Err(err) => return Err(err),
-                    };
-                    media_count += 1;
-
-                    if let Some(task) = &task {
-                        task.update_status(format!(
-                            "Processing video {} ({})",
-                            media_count, metadata.title
-                        ));
-                    }
-
-                    info!(
-                        "{}: Fetching media info for {}",
-                        &source_metadata.uploader, &metadata.title
-                    );
-                    if metadata.timestamp >= fetch_before_timestamp {
-                        saw_newer_item = true;
-                    }
-                    if should_stop_early
-                        && metadata.timestamp < fetch_before_timestamp
-                        && (order_known || saw_newer_item)
-                    {
-                        // For unknown order, avoid stopping before we see any recent items.
-                        break;
-                    }
-
-                    // Correctness lives in the age gate below; early stop is only a scan
-                    // optimization when list ordering is known or inferred.
-                    let media_metadata: MediaMetadata = metadata.into();
-                    let download_media_id = sync_media_item(
-                        &self.ctx.db,
-                        source.id,
-                        &source_metadata.uploader,
-                        media_metadata,
-                        fetch_before_timestamp,
-                    )
-                    .await?;
-                    if let Some(media_id) = download_media_id {
-                        FetchMediaWorker::perform_later(
-                            &self.ctx,
-                            FetchMediaWorkerArgs { media_id },
-                        )
-                        .await?;
-                    }
-                }
-
-                if let Some(task) = &task {
-                    task.update_status("Cleaning up old videos...".to_string());
-                }
-
-                // select all media that were created after the fetch_before_timestamp
-                // this info is stored in metadata.timestamp, so we need to load all media for source in batches and check the timestamp
-
-                cleanup_out_of_window_media(
-                    &self.ctx.db,
-                    source.id,
-                    fetch_before_timestamp,
-                    &source_metadata.uploader,
-                )
-                .await?;
-
-                let source_update = SourceActiveModel {
-                    id: Set(source.id),
-                    last_refreshed_at: Set(Some(chrono::Utc::now())),
-                    ..Default::default()
-                };
-                crate::models::sources::Sources::update(source_update)
-                    .exec(&self.ctx.db)
-                    .await?;
-
-                info!("{}: Finished source reindex", source_metadata.uploader);
-            }
-
-            Ok(())
-        }
-        .await;
-
-        // Handle errors if any
-        if let Err(e) = &result {
-            error!("Source refresh failed: {}", e);
-
-            // Report the error if we have a task
-            if let Some(t) = task.take() {
-                let error_msg = match e {
-                    Error::Message(msg) => msg.clone(),
-                    _ => format!(
-                        "Source refresh failed: {}",
-                        e.to_string().split('\n').next().unwrap_or("Unknown error")
-                    ),
-                };
-                t.mark_failed(error_msg);
-            }
-        } else {
-            // On success, mark the task as complete for metrics
-            if let Some(t) = task.take() {
-                t.complete();
+        let result = self.refresh(&source, &task).await;
+        match &result {
+            Ok(()) => task.complete(),
+            Err(error) => {
+                error!("Source refresh failed: {}", error);
+                task.mark_failed(refresh_failure_message(error));
             }
         }
-
-        // Return the original result to propagate errors properly
         result
     }
 }
