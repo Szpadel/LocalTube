@@ -1,6 +1,8 @@
 use crate::{job_tracking::slots::TaskSlots, ytdlp_debug};
 use loco_rs::{Error, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::OnceLock;
@@ -10,7 +12,6 @@ use tracing::{info, warn};
 use yt_dlp::client::deps::LibraryInstaller;
 
 const LIBS_DIR: &str = "libs";
-const STREAM_ERROR_MESSAGE: &str = "yt-dlp stream failed; check logs for details";
 /// yt-dlp starts each error report on stderr with this prefix.
 const ERROR_LINE_PREFIX: &str = "ERROR:";
 /// The `ie_key` and `extractor_key` of the yt-dlp extractor for `YouTube`
@@ -245,12 +246,22 @@ fn flatten_probe_entries(entries: Option<Vec<Option<ProbeEntry>>>) -> Vec<ProbeE
 ///
 /// Example: `(exit status: 1) ERROR: [youtube] abc: Video unavailable`.
 fn describe_run(output: &Output) -> String {
-    let mut description = format!("({})", output.status);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for error_line in stderr
-        .lines()
-        .filter(|line| line.starts_with(ERROR_LINE_PREFIX))
-    {
+    describe_end(
+        &output.status,
+        stderr
+            .lines()
+            .filter(|line| line.starts_with(ERROR_LINE_PREFIX)),
+    )
+}
+
+/// Formats `outcome` in parentheses, followed by `error_lines`, as [`describe_run`] does.
+fn describe_end<'a>(
+    outcome: &dyn Display,
+    error_lines: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut description = format!("({outcome})");
+    for error_line in error_lines {
         description.push(' ');
         description.push_str(error_line);
     }
@@ -505,7 +516,8 @@ fn parse_upload_date(value: &str) -> Option<i64> {
 ///
 /// The returned stream yields `Ok(VideoMetadata)` entries. If yt-dlp cannot
 /// start, exits non-zero, or produces zero items, a single `Err` is sent
-/// before closing the channel.
+/// before closing the channel. The error states the exit status and the last
+/// `ERROR:` lines of yt-dlp.
 ///
 /// # Note
 ///
@@ -562,6 +574,7 @@ fn stream_media_list_from(
         let mut stdout_done = false;
         let mut stderr_done = false;
         let mut items_emitted = 0usize;
+        let mut error_lines = RecentErrorLines::default();
 
         while !stdout_done || !stderr_done {
             tokio::select! {
@@ -604,6 +617,7 @@ fn stream_media_list_from(
                                 continue;
                             }
                             ytdlp_debug::log_ytdlp_line("stream_media_list_stderr", &line, Some(&url), None).await;
+                            error_lines.record(line);
                         }
                         Ok(None) => {
                             stderr_done = true;
@@ -617,16 +631,15 @@ fn stream_media_list_from(
             }
         }
 
-        let exit_success = match cmd.wait().await {
-            Ok(status) => status.success(),
-            Err(err) => {
-                warn!(error = %err, "failed to wait on yt-dlp");
-                false
-            }
-        };
-
+        let exit = cmd.wait().await;
+        let exit_success = exit.as_ref().is_ok_and(std::process::ExitStatus::success);
         if stream_should_fail(exit_success, items_emitted) {
-            let _ = tx.send(Err(Error::string(STREAM_ERROR_MESSAGE))).await;
+            let outcome = match &exit {
+                Ok(status) => status.to_string(),
+                Err(error) => format!("wait failed: {error}"),
+            };
+            let message = error_lines.stream_failure_message(items_emitted, &outcome);
+            let _ = tx.send(Err(Error::string(&message))).await;
         }
     });
     rx
@@ -634,6 +647,37 @@ fn stream_media_list_from(
 
 fn stream_should_fail(exit_success: bool, items_emitted: usize) -> bool {
     !exit_success || items_emitted == 0
+}
+
+/// The last `ERROR:` lines that a streaming yt-dlp run wrote to stderr.
+#[derive(Debug, Default)]
+struct RecentErrorLines(VecDeque<String>);
+
+impl RecentErrorLines {
+    /// A long list can report one error for each unavailable entry, so only
+    /// the last lines are kept. They include the error that ended the run.
+    const KEPT: usize = 5;
+
+    /// Keeps `stderr_line` when it is an `ERROR:` line.
+    fn record(&mut self, stderr_line: String) {
+        if !stderr_line.starts_with(ERROR_LINE_PREFIX) {
+            return;
+        }
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back(stderr_line);
+    }
+
+    /// Describes a failed stream that emitted `items_emitted` items and ended with `outcome`.
+    ///
+    /// Example: `yt-dlp stream failed after 3 items (exit status: 1) ERROR: [youtube] abc: Video unavailable`.
+    fn stream_failure_message(&self, items_emitted: usize, outcome: &dyn Display) -> String {
+        format!(
+            "yt-dlp stream failed after {items_emitted} items {}",
+            describe_end(outcome, self.0.iter().map(String::as_str))
+        )
+    }
 }
 
 /// Downloads media from given URL
@@ -728,7 +772,7 @@ mod tests {
     use super::{
         detect_list_order, extract_list_tabs, flatten_probe_entries, parse_stdout_json,
         stream_media_list_from, stream_should_fail, update_binary_atomically, MediaListOrder,
-        ProbeEntry, ProbeOutput, SourceListOrder, SourceListTabOption,
+        ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder, SourceListTabOption,
     };
     use serial_test::serial;
     use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
@@ -909,6 +953,23 @@ mod tests {
             url: None,
             title: None,
         }
+    }
+
+    #[test]
+    fn stream_failure_message_reports_outcome_and_last_error_lines() {
+        let mut error_lines = RecentErrorLines::default();
+        error_lines.record("WARNING: [youtube] v0: Some formats were skipped".to_string());
+        for id in 1..=6 {
+            error_lines.record(format!("ERROR: [youtube] v{id}: Video unavailable"));
+        }
+
+        assert_eq!(
+            error_lines.stream_failure_message(1, &"exit status: 1"),
+            "yt-dlp stream failed after 1 items (exit status: 1) \
+             ERROR: [youtube] v2: Video unavailable ERROR: [youtube] v3: Video unavailable \
+             ERROR: [youtube] v4: Video unavailable ERROR: [youtube] v5: Video unavailable \
+             ERROR: [youtube] v6: Video unavailable"
+        );
     }
 
     #[test]
