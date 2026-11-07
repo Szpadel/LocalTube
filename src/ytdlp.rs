@@ -185,6 +185,20 @@ pub enum SourceListOrder {
     OldestFirst,
 }
 
+impl SourceListOrder {
+    /// Infers the order of a list from the timestamps of its first two entries.
+    ///
+    /// Returns `None` when the timestamps are equal.
+    #[must_use]
+    pub fn from_first_timestamps(first: i64, second: i64) -> Option<Self> {
+        match first.cmp(&second) {
+            std::cmp::Ordering::Less => Some(Self::OldestFirst),
+            std::cmp::Ordering::Greater => Some(Self::NewestFirst),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Deserialize, Serialize)]
 pub struct SourceListTabOption {
     pub url: String,
@@ -486,15 +500,7 @@ fn detect_list_order(entries: &[ProbeEntry]) -> Option<SourceListOrder> {
 
     let first = entry_timestamp(&entries[0])?;
     let second = entry_timestamp(&entries[1])?;
-    if first == second {
-        return None;
-    }
-
-    if first < second {
-        Some(SourceListOrder::OldestFirst)
-    } else {
-        Some(SourceListOrder::NewestFirst)
-    }
+    SourceListOrder::from_first_timestamps(first, second)
 }
 
 fn entry_timestamp(entry: &ProbeEntry) -> Option<i64> {

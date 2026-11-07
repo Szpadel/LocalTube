@@ -63,14 +63,10 @@ fn probe_mode_for(metadata: Option<&SourceMetadata>) -> ListProbeMode {
     }
 }
 
-fn should_stop_early(list_kind: Option<&SourceListKind>, list_count: Option<u64>) -> bool {
-    match list_kind {
-        Some(SourceListKind::List) => {
-            // Small lists are safe to scan fully; large lists need early stop.
-            !matches!(list_count, Some(count) if count <= SMALL_LIST_THRESHOLD)
-        }
-        _ => true,
-    }
+/// Small lists are safe to scan fully; large lists need early stop.
+fn is_small_list(list_kind: Option<&SourceListKind>, list_count: Option<u64>) -> bool {
+    matches!(list_kind, Some(SourceListKind::List))
+        && matches!(list_count, Some(count) if count <= SMALL_LIST_THRESHOLD)
 }
 
 fn stream_order_for(
@@ -411,6 +407,88 @@ async fn update_source_metadata(
     })
 }
 
+/// Decides where the scan of a source list stops.
+///
+/// The scan reads a small list to its end. In other lists, it stops at the
+/// first item before the fetch window, but only when the stream yields the
+/// newest items first. The scan knows that from one of these:
+///
+/// - the list order in the source metadata,
+/// - an earlier item in the fetch window,
+/// - the timestamps of the first two items, when the list order is unknown.
+///
+/// The stored count of a small list can be wrong. Thus the scan reads at
+/// most [`SMALL_LIST_THRESHOLD`] items of a small list before it can stop.
+struct ScanCutoff {
+    fetch_before_timestamp: i64,
+    small_list: bool,
+    saw_item_in_window: bool,
+    order: OrderEvidence,
+}
+
+/// What a scan knows about the order of its list.
+enum OrderEvidence {
+    /// The source metadata has the order. Then the stream yields the
+    /// newest items first, see `stream_order_for`.
+    Stored,
+    /// The scan has no item yet.
+    NoItem,
+    /// The scan has one item, with this timestamp.
+    FirstItem(i64),
+    /// The scan has two items. `None` when their timestamps are equal.
+    Inferred(Option<SourceListOrder>),
+}
+
+impl ScanCutoff {
+    fn new(metadata: &SourceMetadata, fetch_before_timestamp: i64) -> Self {
+        Self {
+            fetch_before_timestamp,
+            small_list: is_small_list(metadata.list_kind.as_ref(), metadata.list_count),
+            saw_item_in_window: false,
+            order: if metadata.list_order.is_some() {
+                OrderEvidence::Stored
+            } else {
+                OrderEvidence::NoItem
+            },
+        }
+    }
+
+    /// Records the item at 1-based `position` in the stream. Returns
+    /// whether the scan stops before this item.
+    ///
+    /// Call it only for items with a known timestamp. A skipped position
+    /// does not change the order inference.
+    fn stops_at(&mut self, position: u64, timestamp: i64) -> bool {
+        self.infer_order(timestamp);
+        if timestamp >= self.fetch_before_timestamp {
+            self.saw_item_in_window = true;
+            return false;
+        }
+
+        let reads_to_end = self.small_list && position <= SMALL_LIST_THRESHOLD;
+        let newest_first = self.saw_item_in_window
+            || matches!(
+                self.order,
+                OrderEvidence::Stored | OrderEvidence::Inferred(Some(SourceListOrder::NewestFirst))
+            );
+        !reads_to_end && newest_first
+    }
+
+    /// Infers the list order from the first two items when the source
+    /// metadata has no order.
+    fn infer_order(&mut self, timestamp: i64) {
+        match self.order {
+            OrderEvidence::NoItem => self.order = OrderEvidence::FirstItem(timestamp),
+            OrderEvidence::FirstItem(first) => {
+                self.order = OrderEvidence::Inferred(SourceListOrder::from_first_timestamps(
+                    first, timestamp,
+                ));
+            }
+            OrderEvidence::Stored | OrderEvidence::Inferred(_) => {}
+        }
+    }
+}
+
 async fn find_source(
     db: &DatabaseConnection,
     source_id: i32,
@@ -554,13 +632,11 @@ impl FetchSourceInfoWorker {
         task: &ActiveTask,
     ) -> Result<()> {
         let metadata = &probed.metadata;
-        let should_stop_early = should_stop_early(metadata.list_kind.as_ref(), metadata.list_count);
-        let order_known = metadata.list_order.is_some();
+        let mut cutoff = ScanCutoff::new(metadata, fetch_before_timestamp);
         let stream_order =
             stream_order_for(metadata.list_kind.as_ref(), metadata.list_order.as_ref());
         let mut media_stream = stream_media_list(&probed.list_url, stream_order).await;
         let mut media_count = 0;
-        let mut saw_newer_item = false;
 
         while let Some(item) = media_stream.recv().await {
             let item = item?;
@@ -570,14 +646,7 @@ impl FetchSourceInfoWorker {
                 "{}: Fetching media info for {}",
                 &metadata.uploader, &item.title
             );
-            if item.timestamp >= fetch_before_timestamp {
-                saw_newer_item = true;
-            }
-            if should_stop_early
-                && item.timestamp < fetch_before_timestamp
-                && (order_known || saw_newer_item)
-            {
-                // For unknown order, avoid stopping before we see any recent items.
+            if cutoff.stops_at(media_count, item.timestamp) {
                 break;
             }
 
@@ -646,12 +715,13 @@ mod tests {
 
     use super::{
         cleanup_out_of_window_media, sync_media_item, FetchSourceInfoWorker,
-        FetchSourceInfoWorkerArgs, RefreshCause,
+        FetchSourceInfoWorkerArgs, RefreshCause, ScanCutoff,
     };
     use crate::{
         app::App,
-        models::_entities,
+        models::{_entities, sources::SourceMetadata},
         workers::refresh_queue::{RefreshQueue, ServedBy},
+        ytdlp::{SourceListKind, SourceListOrder},
     };
     use loco_rs::testing::prelude::*;
     use loco_rs::{app::AppContext, bgworker::BackgroundWorker};
@@ -659,6 +729,75 @@ mod tests {
     use serial_test::serial;
 
     use crate::models::medias::MediaMetadata;
+
+    /// Items with a timestamp before this value are outside the fetch window.
+    const FETCH_BEFORE: i64 = 1_000;
+
+    fn list_metadata(
+        list_count: Option<u64>,
+        list_order: Option<SourceListOrder>,
+    ) -> SourceMetadata {
+        SourceMetadata {
+            uploader: "Uploader".to_string(),
+            items: 0,
+            source_provider: "Youtube".to_string(),
+            list_kind: Some(SourceListKind::List),
+            list_count,
+            list_order,
+            list_tab: None,
+            list_tabs: None,
+        }
+    }
+
+    /// Returns the 1-based position of the item before which the scan stops.
+    fn stop_position(
+        metadata: &SourceMetadata,
+        timestamps: impl IntoIterator<Item = i64>,
+    ) -> Option<u64> {
+        let mut cutoff = ScanCutoff::new(metadata, FETCH_BEFORE);
+        (1..)
+            .zip(timestamps)
+            .find(|&(position, timestamp)| cutoff.stops_at(position, timestamp))
+            .map(|(position, _)| position)
+    }
+
+    #[test]
+    fn scan_stops_at_first_old_item_when_order_is_known() {
+        let metadata = list_metadata(None, Some(SourceListOrder::NewestFirst));
+
+        assert_eq!(stop_position(&metadata, [1_200, 1_100, 900, 800]), Some(3));
+    }
+
+    #[test]
+    fn scan_stops_at_second_old_item_when_unknown_order_descends() {
+        let metadata = list_metadata(None, None);
+
+        assert_eq!(stop_position(&metadata, [900, 800, 700, 600]), Some(2));
+    }
+
+    #[test]
+    fn scan_continues_when_unknown_order_ascends() {
+        let metadata = list_metadata(None, None);
+
+        assert_eq!(stop_position(&metadata, [600, 700, 800, 900]), None);
+    }
+
+    #[test]
+    fn scan_reads_small_list_to_its_end() {
+        let metadata = list_metadata(Some(25), Some(SourceListOrder::NewestFirst));
+
+        assert_eq!(stop_position(&metadata, (0..25).map(|age| 900 - age)), None);
+    }
+
+    #[test]
+    fn scan_stops_when_small_list_has_more_items_than_its_count() {
+        let metadata = list_metadata(Some(2), Some(SourceListOrder::NewestFirst));
+
+        assert_eq!(
+            stop_position(&metadata, (0..500).map(|age| 900 - age)),
+            Some(26)
+        );
+    }
 
     async fn insert_source(ctx: &AppContext) -> _entities::sources::Model {
         _entities::sources::ActiveModel {
