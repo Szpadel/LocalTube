@@ -308,6 +308,35 @@ async fn test_refresh_starts_when_waiting_download_stops_waiting() {
 }
 
 #[tokio::test]
+async fn test_metrics_report_queued_tasks() {
+    let manager = test_manager();
+    let slots = test_slots();
+    let _running = manager
+        .add_task(TaskType::DownloadVideo, "Running".into())
+        .start(&slots)
+        .await;
+    let old = manager.add_task(TaskType::DownloadVideo, "Old".into());
+    let _new = manager.add_task(TaskType::DownloadVideo, "New".into());
+    manager
+        .tasks
+        .lock()
+        .unwrap()
+        .get_mut(old.id())
+        .unwrap()
+        .created_at -= Duration::from_secs(90);
+
+    let metrics = manager.get_metrics();
+
+    let downloads = &metrics.tasks[&TaskType::DownloadVideo].queue;
+    assert_eq!(downloads.queued_count, 2);
+    assert_eq!(downloads.running_count, 1);
+    assert_eq!(downloads.oldest_queued_seconds, Some(90));
+    let refreshes = &metrics.tasks[&TaskType::RefreshIndex].queue;
+    assert_eq!(refreshes.queued_count, 0);
+    assert_eq!(refreshes.oldest_queued_seconds, None);
+}
+
+#[tokio::test]
 async fn test_cleanup_timing() {
     let manager = test_manager();
     let slots = test_slots();

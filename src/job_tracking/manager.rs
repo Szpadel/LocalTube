@@ -11,7 +11,7 @@ use tracing::info;
 
 use crate::gluetun::controller::{GluetunError, GluetunRestartOutcome};
 use crate::job_tracking::{
-    metrics::{AllMetrics, TaskMetricData, TaskMetrics},
+    metrics::{AllMetrics, QueueMetrics, TaskMetricData, TaskMetrics},
     task::{QueuedTask, SerializableTaskStatus, Task, TaskState, TaskStatus, TaskType, TaskUpdate},
 };
 
@@ -245,11 +245,12 @@ impl TaskManager {
 
     /// # Panics
     ///
-    /// Panics if the metrics map lock is poisoned.
+    /// Panics if the metrics map lock or the task registry mutex is poisoned.
     #[must_use]
     pub fn get_metrics(&self) -> AllMetrics {
-        let metrics = self.metrics.read().unwrap();
         let now = Instant::now();
+        let mut queues = self.queue_metrics(now);
+        let metrics = self.metrics.read().unwrap();
         let tasks = metrics
             .iter()
             .map(|(task_type, data)| {
@@ -283,6 +284,7 @@ impl TaskManager {
                         last_restart_outcome: data.restart.last_outcome.clone(),
                         last_restart_error: data.restart.last_error.clone(),
                         restart_in_progress: data.restart.in_progress,
+                        queue: queues.remove(task_type).unwrap_or_default(),
                     },
                 )
             })
@@ -292,6 +294,25 @@ impl TaskManager {
             tasks,
             gluetun_enabled: self.gluetun_enabled_internal(),
         }
+    }
+
+    /// Counts the queued and the running tasks of each type at `now`.
+    fn queue_metrics(&self, now: Instant) -> HashMap<TaskType, QueueMetrics> {
+        let tasks = self.tasks.lock().unwrap();
+        let mut queues: HashMap<TaskType, QueueMetrics> = HashMap::new();
+        for task in tasks.values() {
+            let queue = queues.entry(task.task_type.clone()).or_default();
+            match task.state {
+                TaskState::Queued => {
+                    queue.queued_count += 1;
+                    let waited = now.saturating_duration_since(task.created_at).as_secs();
+                    queue.oldest_queued_seconds = queue.oldest_queued_seconds.max(Some(waited));
+                }
+                TaskState::InProgress => queue.running_count += 1,
+                TaskState::Completed | TaskState::Failed(_) => {}
+            }
+        }
+        queues
     }
 
     #[must_use]

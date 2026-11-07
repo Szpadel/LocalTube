@@ -41,6 +41,19 @@ pub struct TaskMetrics {
     pub last_restart_outcome: Option<String>,
     pub last_restart_error: Option<String>,
     pub restart_in_progress: bool,
+    pub queue: QueueMetrics,
+}
+
+/// The tracked tasks of one type that did not end.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct QueueMetrics {
+    /// Tasks that wait to start.
+    pub queued_count: usize,
+    /// Tasks that run.
+    pub running_count: usize,
+    /// How long the oldest queued task waits, in seconds. `None` when no
+    /// task waits.
+    pub oldest_queued_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
