@@ -79,7 +79,8 @@ impl BackgroundWorker<FetchMediaWorkerArgs> for FetchMediaWorker {
             );
 
             // This is where errors are most likely to happen
-            let file_path = crate::ytdlp::download_media(&metadata.original_url, &source).await?;
+            let url = crate::ytdlp::WebUrl::parse(&metadata.original_url)?;
+            let file_path = crate::ytdlp::download_media(&url, &source).await?;
 
             info!(
                 "{} Downloaded {} to {}",

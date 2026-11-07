@@ -48,6 +48,7 @@ yt-dlp = "2.8.3"
 tokio-process-terminate = "0.3.2"
 reqwest = { version = "0.13.5", features = ["json", "rustls"] }
 thiserror = "2.0.21"
+url = "2.5.8"
 
 [[bin]]
 name = "localtube-cli"

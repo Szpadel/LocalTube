@@ -54,6 +54,51 @@ pub fn ytdlp_concurrency() -> &'static TaskSlots {
     })
 }
 
+/// An absolute `http` or `https` URL. The yt-dlp functions accept no
+/// other URL.
+///
+/// yt-dlp also reads other schemes, and it reads an argument that starts
+/// with `-` as an option. A source URL comes from a user, and a listed URL
+/// comes from the remote site, so the app checks each URL before yt-dlp
+/// gets it. A URL with a scheme cannot start with `-`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebUrl(String);
+
+impl WebUrl {
+    /// Checks `url` and keeps it unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `url` is an absolute `http` or `https` URL.
+    pub fn parse(url: &str) -> Result<Self> {
+        let parsed = url::Url::parse(url)
+            .map_err(|error| Error::string(&format!("Invalid URL {url}: {error}")))?;
+        match parsed.scheme() {
+            "http" | "https" => Ok(Self(url.to_string())),
+            scheme => Err(Error::string(&format!(
+                "Unsupported URL scheme {scheme} in {url}: only http and https are allowed"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Display for WebUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for WebUrl {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_ref()
+    }
+}
+
 static MEDIA_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
 /// Returns the configured media directory path
@@ -347,7 +392,7 @@ fn parse_stdout_json<T: DeserializeOwned>(output: &Output) -> Result<T> {
 ///
 /// This function does not acquire a task slot. The caller must ensure
 /// proper concurrency control (typically via `ActiveTask`).
-pub async fn fetch_video_metadata(url: &str) -> Result<VideoMetadata> {
+pub async fn fetch_video_metadata(url: &WebUrl) -> Result<VideoMetadata> {
     // `--dump-json` gives the file name that `VideoMetadata` needs.
     // `--dump-single-json` gives no file name.
     let output = Command::new(yt_dlp_path())
@@ -361,7 +406,13 @@ pub async fn fetch_video_metadata(url: &str) -> Result<VideoMetadata> {
         .output()
         .await?;
 
-    ytdlp_debug::log_ytdlp_json("fetch_video_metadata", &output.stdout, Some(url), None).await;
+    ytdlp_debug::log_ytdlp_json(
+        "fetch_video_metadata",
+        &output.stdout,
+        Some(url.as_str()),
+        None,
+    )
+    .await;
     parse_stdout_json(&output)
 }
 
@@ -370,7 +421,7 @@ pub async fn fetch_video_metadata(url: &str) -> Result<VideoMetadata> {
 /// # Errors
 ///
 /// Returns error if yt-dlp fails or the response parsing fails.
-pub async fn probe_list_metadata(url: &str, mode: ListProbeMode) -> Result<ListProbe> {
+pub async fn probe_list_metadata(url: &WebUrl, mode: ListProbeMode) -> Result<ListProbe> {
     let item_spec = match mode {
         ListProbeMode::Minimal => "1:1",
         ListProbeMode::OrderAware => "1:2",
@@ -385,7 +436,13 @@ pub async fn probe_list_metadata(url: &str, mode: ListProbeMode) -> Result<ListP
         .await?;
 
     // Use a tiny probe to avoid loading entire large lists just to detect order/count.
-    ytdlp_debug::log_ytdlp_json("probe_list_metadata", &output.stdout, Some(url), None).await;
+    ytdlp_debug::log_ytdlp_json(
+        "probe_list_metadata",
+        &output.stdout,
+        Some(url.as_str()),
+        None,
+    )
+    .await;
     let probe: ProbeOutput = parse_stdout_json(&output)?;
     let ProbeOutput {
         kind,
@@ -442,7 +499,7 @@ pub async fn probe_list_metadata(url: &str, mode: ListProbeMode) -> Result<ListP
 /// # Errors
 ///
 /// Returns error if yt-dlp fails or the response parsing fails.
-pub async fn probe_list_tabs(url: &str) -> Result<Vec<SourceListTabOption>> {
+pub async fn probe_list_tabs(url: &WebUrl) -> Result<Vec<SourceListTabOption>> {
     const TAB_PROBE_MAX: usize = 10;
     let output = Command::new(yt_dlp_path())
         .arg("--dump-single-json")
@@ -454,7 +511,13 @@ pub async fn probe_list_tabs(url: &str) -> Result<Vec<SourceListTabOption>> {
         .arg(url)
         .output()
         .await?;
-    ytdlp_debug::log_ytdlp_json("probe_list_tabs", &output.stdout, Some(url), Some("flat")).await;
+    ytdlp_debug::log_ytdlp_json(
+        "probe_list_tabs",
+        &output.stdout,
+        Some(url.as_str()),
+        Some("flat"),
+    )
+    .await;
     let probe: ProbeOutput = parse_stdout_json(&output)?;
     let entries = flatten_probe_entries(probe.entries);
     Ok(extract_list_tabs(&entries))
@@ -551,7 +614,7 @@ fn parse_upload_date(value: &str) -> Option<i64> {
 pub enum ListEntry {
     /// The listing names the video only. [`fetch_video_metadata`] reads its
     /// metadata. `url` is also the `original_url` of that metadata.
-    Unresolved { url: String, title: Option<String> },
+    Unresolved { url: WebUrl, title: Option<String> },
     /// The extractor gave the metadata of the video in the listing.
     Resolved(VideoMetadata),
 }
@@ -577,14 +640,19 @@ struct ListEntryHeader {
 }
 
 /// Parses one JSON line of a flat listing.
-fn parse_list_entry(line: &str) -> serde_json::Result<ListEntry> {
+///
+/// # Errors
+///
+/// Returns an error if the line is no entry, or if an unresolved entry has
+/// no [`WebUrl`].
+fn parse_list_entry(line: &str) -> Result<ListEntry> {
     let header: ListEntryHeader = serde_json::from_str(line)?;
     match (header.kind.as_deref(), header.url) {
         (Some("url" | "url_transparent"), Some(url)) => Ok(ListEntry::Unresolved {
-            url,
+            url: WebUrl::parse(&url)?,
             title: header.title,
         }),
-        _ => serde_json::from_str(line).map(ListEntry::Resolved),
+        _ => Ok(ListEntry::Resolved(serde_json::from_str(line)?)),
     }
 }
 
@@ -604,7 +672,7 @@ fn parse_list_entry(line: &str) -> serde_json::Result<ListEntry> {
 /// This function does not acquire a task slot. The caller must ensure
 /// proper concurrency control (typically via `ActiveTask`).
 pub async fn stream_list_entries(
-    url: &str,
+    url: &WebUrl,
     order: MediaListOrder,
 ) -> tokio::sync::mpsc::Receiver<Result<ListEntry>> {
     let binary = yt_dlp_path();
@@ -773,7 +841,7 @@ impl RecentErrorLines {
 /// This function does not acquire the concurrency semaphore. The caller
 /// must ensure proper concurrency control (typically via `ActiveTask`).
 pub async fn download_media(
-    url: &str,
+    url: &WebUrl,
     source: &crate::models::_entities::sources::Model,
 ) -> Result<String> {
     let media_dir = media_directory();
@@ -821,7 +889,7 @@ pub async fn download_media(
     ytdlp_debug::log_ytdlp_json(
         "download_media",
         &output.stdout,
-        Some(url),
+        Some(url.as_str()),
         Some(&format!("source_id={}", source.id)),
     )
     .await;
@@ -855,7 +923,7 @@ mod tests {
         detect_list_order, extract_list_tabs, flatten_probe_entries, parse_list_entry,
         parse_stdout_json, replace_with_updated_copy, stream_entries_of, stream_should_fail,
         update_outcome, ListEntry, ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder,
-        SourceListTabOption,
+        SourceListTabOption, WebUrl,
     };
     use loco_rs::Error;
     use std::os::unix::process::ExitStatusExt;
@@ -985,8 +1053,38 @@ mod tests {
         let ListEntry::Unresolved { url, title } = entry else {
             panic!("a url entry must be unresolved: {entry:?}");
         };
-        assert_eq!(url, "https://www.youtube.com/watch?v=jfjyx1GvrJk");
+        assert_eq!(url.as_str(), "https://www.youtube.com/watch?v=jfjyx1GvrJk");
         assert_eq!(title.as_deref(), Some("Forget Thermal Paste!"));
+    }
+
+    #[test]
+    fn parse_list_entry_rejects_unresolved_entry_without_web_url() {
+        let line = r#"{"_type": "url", "url": "file:///etc/passwd", "title": "Local"}"#;
+
+        assert!(parse_list_entry(line).is_err());
+    }
+
+    #[test]
+    fn web_url_accepts_http_and_https() {
+        for url in [
+            "https://www.youtube.com/@greatscottlab",
+            "HTTP://example.com/list",
+        ] {
+            assert_eq!(WebUrl::parse(url).expect(url).as_str(), url);
+        }
+    }
+
+    #[test]
+    fn web_url_rejects_other_schemes_and_options() {
+        for url in [
+            "file:///etc/passwd",
+            "ftp://example.com/video",
+            "--exec=echo injected",
+            "-https://example.com",
+            "www.youtube.com/watch?v=abc",
+        ] {
+            assert!(WebUrl::parse(url).is_err(), "{url} must be rejected");
+        }
     }
 
     #[test]

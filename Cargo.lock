@@ -3124,6 +3124,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unic-langid",
+ "url",
  "uuid",
  "validator",
  "yt-dlp",

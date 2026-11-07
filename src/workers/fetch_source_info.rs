@@ -12,7 +12,9 @@ use crate::{
         fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
         refresh_queue::{RefreshQueue, ServedBy},
     },
-    ytdlp::{self, ListEntry, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder},
+    ytdlp::{
+        self, ListEntry, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder, WebUrl,
+    },
 };
 use crate::{
     models::{
@@ -290,7 +292,7 @@ impl ListedVideo {
 
 /// A listed video whose metadata yt-dlp could not read.
 struct UnreadVideo {
-    url: String,
+    url: WebUrl,
     error: Error,
 }
 
@@ -315,7 +317,7 @@ async fn read_listed_video(
 
     // The database stores the `original_url` of a video. For a listed
     // video, that is the listed URL, see `ListEntry::Unresolved`.
-    let known = find_existing_media(db, source_id, &url)
+    let known = find_existing_media(db, source_id, url.as_str())
         .await?
         .and_then(|media| Some((media.get_metadata()?, media)));
     if let Some((metadata, media)) = known {
@@ -369,7 +371,7 @@ async fn cleanup_out_of_window_media(
 struct ProbedSource {
     metadata: SourceMetadata,
     /// The list that the refresh scans: the source URL or its selected tab.
-    list_url: String,
+    list_url: WebUrl,
 }
 
 /// Probes the list behind `source`, saves the new source metadata, and
@@ -380,7 +382,8 @@ async fn update_source_metadata(
     source: &crate::models::_entities::sources::Model,
 ) -> Result<ProbedSource> {
     let existing_metadata = source.get_metadata();
-    let list_tabs = match probe_list_tabs(&source.url).await {
+    let source_url = WebUrl::parse(&source.url)?;
+    let list_tabs = match probe_list_tabs(&source_url).await {
         Ok(tabs) => tabs,
         Err(err) => {
             // Tab probing is best-effort; preserve prior tabs on transient failures.
@@ -435,6 +438,8 @@ async fn update_source_metadata(
         Some(selected) => selected.clone(),
         None => source.url.clone(),
     };
+    // A tab URL comes from the remote site.
+    let effective_url = WebUrl::parse(&effective_url)?;
     let probe_mode = probe_mode_for(existing_metadata.as_ref());
     // Delegate list detection to yt-dlp so all providers stay supported.
     let probe = probe_list_metadata(&effective_url, probe_mode)
@@ -924,7 +929,7 @@ mod tests {
         app::App,
         models::{_entities, sources::SourceMetadata},
         workers::refresh_queue::{RefreshQueue, ServedBy},
-        ytdlp::{ListEntry, SourceListKind, SourceListOrder},
+        ytdlp::{ListEntry, SourceListKind, SourceListOrder, WebUrl},
     };
     use loco_rs::testing::prelude::*;
     use loco_rs::{app::AppContext, bgworker::BackgroundWorker};
@@ -1155,7 +1160,7 @@ mod tests {
             &boot.app_context.db,
             source.id,
             ListEntry::Unresolved {
-                url: url.to_string(),
+                url: WebUrl::parse(url).expect("the test URL is valid"),
                 title: Some("Known".to_string()),
             },
         )
