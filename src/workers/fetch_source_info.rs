@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use loco_rs::prelude::*;
 use sea_orm::{Condition, Set};
 use serde::{Deserialize, Serialize};
@@ -5,6 +7,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     job_tracking::{manager::register_refresh_task, task::ActiveTask},
+    services::retry::RetryScheduler,
     workers::{
         fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
         refresh_queue::{RefreshQueue, ServedBy},
@@ -23,6 +26,13 @@ use crate::{
 };
 
 const SMALL_LIST_THRESHOLD: u64 = 25;
+
+// A retry reads the videos that a refresh could not read. Three retries five
+// minutes apart cover a short failure, for example a rate limit. A longer
+// failure waits for the next scheduled refresh. These values are a first
+// choice and are not measured.
+const VIDEO_RETRY_DELAY: Duration = Duration::from_mins(5);
+const MAX_VIDEO_RETRIES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshItemAgeDecision {
@@ -640,16 +650,30 @@ pub enum RefreshCause {
     Due,
     /// A user saved the source settings.
     SourceSaved,
+    /// A refresh could not read the metadata of some videos. `attempt`
+    /// counts the retries since the last refresh of another cause.
+    VideoRetry { attempt: u32 },
 }
 
 impl RefreshCause {
     fn served_by(self) -> ServedBy {
         match self {
-            // A refresh that reads the source now is fresh enough.
-            Self::Due => ServedBy::AnyJob,
+            // A running refresh reads each listed video that the database
+            // does not have, also each video that failed before.
+            Self::Due | Self::VideoRetry { .. } => ServedBy::AnyJob,
             // A running refresh can have read the old settings.
             Self::SourceSaved => ServedBy::WaitingJob,
         }
+    }
+
+    /// Returns the cause of the retry after a refresh of this cause could
+    /// not read some videos. Returns `None` after [`MAX_VIDEO_RETRIES`].
+    fn next_video_retry(self) -> Option<Self> {
+        let attempt = match self {
+            Self::VideoRetry { attempt } => attempt + 1,
+            Self::Due | Self::SourceSaved => 1,
+        };
+        (attempt <= MAX_VIDEO_RETRIES).then_some(Self::VideoRetry { attempt })
     }
 }
 
@@ -683,10 +707,13 @@ impl FetchSourceInfoWorker {
     }
 
     /// Refreshes the source metadata and syncs the media of the source.
-    async fn refresh(&self, source_id: i32, task: &ActiveTask) -> Result<()> {
+    ///
+    /// Returns the number of listed videos whose metadata yt-dlp could not
+    /// read.
+    async fn refresh(&self, source_id: i32, task: &ActiveTask) -> Result<usize> {
         // Requests merged into this job can have changed the source while it waited.
         let Some(source) = find_source(&self.ctx.db, source_id).await? else {
-            return Ok(());
+            return Ok(0);
         };
         info!("Fetching source info for {}", source.url);
 
@@ -724,7 +751,7 @@ impl FetchSourceInfoWorker {
             unread_videos,
             "{}: Finished source reindex", probed.metadata.uploader
         );
-        Ok(())
+        Ok(unread_videos)
     }
 
     /// Scans the media list of the source. Syncs each scanned item in the
@@ -800,6 +827,42 @@ impl FetchSourceInfoWorker {
         }
         Ok(unread_videos)
     }
+
+    /// Requests a refresh of the source after [`VIDEO_RETRY_DELAY`], so that
+    /// it reads the videos that a refresh of `cause` could not read.
+    fn schedule_video_retry(&self, source_id: i32, cause: RefreshCause) {
+        let Some(retry) = cause.next_video_retry() else {
+            warn!(
+                source_id,
+                "Unread videos wait for the next scheduled refresh of the source"
+            );
+            return;
+        };
+        info!(
+            source_id,
+            ?retry,
+            delay_seconds = VIDEO_RETRY_DELAY.as_secs(),
+            "Scheduled a retry of unread videos"
+        );
+
+        let check_ctx = self.ctx.clone();
+        let action_ctx = self.ctx.clone();
+        RetryScheduler::spawn_detached(
+            VIDEO_RETRY_DELAY,
+            move || async move { Ok(find_source(&check_ctx.db, source_id).await?.is_some()) },
+            move || async move {
+                Self::perform_later(
+                    &action_ctx,
+                    FetchSourceInfoWorkerArgs {
+                        source_id,
+                        cause: retry,
+                    },
+                )
+                .await
+                .map(|_| ())
+            },
+        );
+    }
 }
 
 #[async_trait]
@@ -830,15 +893,22 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
         let task = queued.start(ytdlp::ytdlp_concurrency()).await;
         let _running = turn.start();
 
-        let result = self.refresh(args.source_id, &task).await;
-        match &result {
-            Ok(()) => task.complete(),
+        match self.refresh(args.source_id, &task).await {
+            Ok(unread_videos) => {
+                // The listing worked, so the refresh succeeded. Only the
+                // unread videos need another attempt.
+                task.complete();
+                if unread_videos > 0 {
+                    self.schedule_video_retry(args.source_id, args.cause);
+                }
+                Ok(())
+            }
             Err(error) => {
                 error!("Source refresh failed: {}", error);
-                task.mark_failed(refresh_failure_message(error));
+                task.mark_failed(refresh_failure_message(&error));
+                Err(error)
             }
         }
-        result
     }
 }
 
@@ -1013,6 +1083,14 @@ mod tests {
             .start();
 
         assert!(request_merges(&boot.app_context, source.id, RefreshCause::Due).await);
+        assert!(
+            request_merges(
+                &boot.app_context,
+                source.id,
+                RefreshCause::VideoRetry { attempt: 1 }
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -1037,6 +1115,25 @@ mod tests {
             .admit(source.id, ServedBy::WaitingJob)
             .expect("no refresh of the source waits");
         assert!(request_merges(&boot.app_context, source.id, RefreshCause::SourceSaved).await);
+    }
+
+    #[test]
+    fn video_retries_end_after_the_maximum() {
+        let mut cause = RefreshCause::Due;
+        let mut attempts = Vec::new();
+        while let Some(retry) = cause.next_video_retry() {
+            attempts.push(retry);
+            cause = retry;
+        }
+
+        assert_eq!(
+            attempts,
+            [
+                RefreshCause::VideoRetry { attempt: 1 },
+                RefreshCause::VideoRetry { attempt: 2 },
+                RefreshCause::VideoRetry { attempt: 3 },
+            ]
+        );
     }
 
     #[tokio::test]
