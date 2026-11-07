@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     models::_entities::sources::{ActiveModel, Column, Entity, Model},
     views,
-    workers::fetch_source_info::{FetchSourceInfoWorker, FetchSourceInfoWorkerArgs},
+    workers::fetch_source_info::{FetchSourceInfoWorker, FetchSourceInfoWorkerArgs, RefreshCause},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,8 +106,14 @@ pub async fn update(
         }
     }
     let item = item.update(&ctx.db).await?;
-    FetchSourceInfoWorker::perform_later(&ctx, FetchSourceInfoWorkerArgs { source_id: item.id })
-        .await?;
+    FetchSourceInfoWorker::perform_later(
+        &ctx,
+        FetchSourceInfoWorkerArgs {
+            source_id: item.id,
+            cause: RefreshCause::SourceSaved,
+        },
+    )
+    .await?;
     format::html(
         "<div class=\"text-sm text-green-600 dark:text-green-400\">Saved. Refresh queued.</div>",
     )
@@ -144,8 +150,14 @@ pub async fn add(
     };
     params.update(&mut item);
     let item = item.insert(&ctx.db).await?;
-    FetchSourceInfoWorker::perform_later(&ctx, FetchSourceInfoWorkerArgs { source_id: item.id })
-        .await?;
+    FetchSourceInfoWorker::perform_later(
+        &ctx,
+        FetchSourceInfoWorkerArgs {
+            source_id: item.id,
+            cause: RefreshCause::SourceSaved,
+        },
+    )
+    .await?;
     views::source::show(&v, &item)
 }
 

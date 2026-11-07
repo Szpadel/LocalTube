@@ -5,7 +5,10 @@ use tracing::{error, info, warn};
 
 use crate::{
     job_tracking::{manager::register_refresh_task, task::ActiveTask},
-    workers::fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
+    workers::{
+        fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
+        refresh_queue::{RefreshQueue, ServedBy},
+    },
     ytdlp::{self, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder},
 };
 use crate::{
@@ -448,6 +451,27 @@ pub struct FetchSourceInfoWorker {
 #[derive(Deserialize, Debug, Serialize)]
 pub struct FetchSourceInfoWorkerArgs {
     pub source_id: i32,
+    pub cause: RefreshCause,
+}
+
+/// Why a source needs a refresh.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum RefreshCause {
+    /// The refresh interval of the source passed.
+    Due,
+    /// A user saved the source settings.
+    SourceSaved,
+}
+
+impl RefreshCause {
+    fn served_by(self) -> ServedBy {
+        match self {
+            // A refresh that reads the source now is fresh enough.
+            Self::Due => ServedBy::AnyJob,
+            // A running refresh can have read the old settings.
+            Self::SourceSaved => ServedBy::WaitingJob,
+        }
+    }
 }
 
 impl FetchSourceInfoWorker {
@@ -468,27 +492,34 @@ impl FetchSourceInfoWorker {
             .await?;
 
         // Now schedule the actual job
-        Self::perform_later(ctx, FetchSourceInfoWorkerArgs { source_id }).await?;
+        Self::perform_later(
+            ctx,
+            FetchSourceInfoWorkerArgs {
+                source_id,
+                cause: RefreshCause::Due,
+            },
+        )
+        .await?;
         Ok(())
     }
 
     /// Refreshes the source metadata and syncs the media of the source.
-    async fn refresh(
-        &self,
-        source: &crate::models::_entities::sources::Model,
-        task: &ActiveTask,
-    ) -> Result<()> {
+    async fn refresh(&self, source_id: i32, task: &ActiveTask) -> Result<()> {
+        // Requests merged into this job can have changed the source while it waited.
+        let Some(source) = find_source(&self.ctx.db, source_id).await? else {
+            return Ok(());
+        };
         info!("Fetching source info for {}", source.url);
 
         task.update_status("Fetching channel metadata...".to_string());
-        let probed = update_source_metadata(&self.ctx.db, source).await?;
+        let probed = update_source_metadata(&self.ctx.db, &source).await?;
 
         task.update_status("Fetching video list...".to_string());
         let fetch_before_timestamp = chrono::Utc::now()
             .checked_sub_signed(chrono::Duration::days(i64::from(source.fetch_last_days)))
             .unwrap()
             .timestamp();
-        self.sync_media_list(source, &probed, fetch_before_timestamp, task)
+        self.sync_media_list(&source, &probed, fetch_before_timestamp, task)
             .await?;
 
         task.update_status("Cleaning up old videos...".to_string());
@@ -576,16 +607,28 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
     }
 
     async fn perform(&self, args: FetchSourceInfoWorkerArgs) -> Result<()> {
+        let Some(waiting) = RefreshQueue::global().admit(args.source_id, args.cause.served_by())
+        else {
+            info!(
+                source_id = args.source_id,
+                cause = ?args.cause,
+                "Merged refresh request into an admitted refresh of the source"
+            );
+            return Ok(());
+        };
         let Some(source) = find_source(&self.ctx.db, args.source_id).await? else {
             return Ok(());
         };
 
-        // Take a task slot and transition to Active
-        // This is where the task actually waits if all slots are taken!
+        // A refresh waits first until no other refresh of its source runs.
+        // It waits for a task slot only after that, so it does not keep a
+        // slot that it cannot use.
         let queued = register_refresh_task(refresh_task_title(&source));
+        let turn = waiting.wait_for_turn().await;
         let task = queued.start(ytdlp::ytdlp_concurrency()).await;
+        let _running = turn.start();
 
-        let result = self.refresh(&source, &task).await;
+        let result = self.refresh(args.source_id, &task).await;
         match &result {
             Ok(()) => task.complete(),
             Err(error) => {
@@ -599,10 +642,19 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_out_of_window_media, sync_media_item};
-    use crate::{app::App, models::_entities};
-    use loco_rs::app::AppContext;
+    use std::time::Duration;
+
+    use super::{
+        cleanup_out_of_window_media, sync_media_item, FetchSourceInfoWorker,
+        FetchSourceInfoWorkerArgs, RefreshCause,
+    };
+    use crate::{
+        app::App,
+        models::_entities,
+        workers::refresh_queue::{RefreshQueue, ServedBy},
+    };
     use loco_rs::testing::prelude::*;
+    use loco_rs::{app::AppContext, bgworker::BackgroundWorker};
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
     use serial_test::serial;
 
@@ -653,6 +705,56 @@ mod tests {
         .insert(&ctx.db)
         .await
         .expect("media should be inserted")
+    }
+
+    /// Runs a refresh request for `source_id` while a refresh of the source
+    /// runs. Returns whether the request merged into an admitted refresh.
+    /// A request that is not merged waits until the running refresh ends.
+    async fn request_merges(ctx: &AppContext, source_id: i32, cause: RefreshCause) -> bool {
+        let worker = FetchSourceInfoWorker::build(ctx);
+        let request = worker.perform(FetchSourceInfoWorkerArgs { source_id, cause });
+        tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .is_ok_and(|result| result.is_ok())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scheduled_refresh_request_merges_into_running_refresh() {
+        let boot = boot_test_with_create_db::<App>().await.unwrap();
+        let source = insert_source(&boot.app_context).await;
+        let _running = RefreshQueue::global()
+            .admit(source.id, ServedBy::AnyJob)
+            .expect("no refresh of the new source is admitted")
+            .wait_for_turn()
+            .await
+            .start();
+
+        assert!(request_merges(&boot.app_context, source.id, RefreshCause::Due).await);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn saved_source_request_merges_only_into_waiting_refresh() {
+        let boot = boot_test_with_create_db::<App>().await.unwrap();
+        let source = insert_source(&boot.app_context).await;
+        let queue = RefreshQueue::global();
+        let _running = queue
+            .admit(source.id, ServedBy::AnyJob)
+            .expect("no refresh of the new source is admitted")
+            .wait_for_turn()
+            .await
+            .start();
+
+        assert!(
+            !request_merges(&boot.app_context, source.id, RefreshCause::SourceSaved).await,
+            "a running refresh can have read the old settings"
+        );
+
+        let _waiting = queue
+            .admit(source.id, ServedBy::WaitingJob)
+            .expect("no refresh of the source waits");
+        assert!(request_merges(&boot.app_context, source.id, RefreshCause::SourceSaved).await);
     }
 
     #[tokio::test]
