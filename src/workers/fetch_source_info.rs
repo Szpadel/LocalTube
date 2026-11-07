@@ -9,16 +9,17 @@ use crate::{
         fetch_media::{FetchMediaWorker, FetchMediaWorkerArgs},
         refresh_queue::{RefreshQueue, ServedBy},
     },
-    ytdlp::{self, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder},
+    ytdlp::{self, ListEntry, ListProbeMode, MediaListOrder, SourceListKind, SourceListOrder},
 };
 use crate::{
     models::{
         _entities::{
             medias::ActiveModel as MediaActiveModel, sources::ActiveModel as SourceActiveModel,
         },
+        medias::MediaMetadata,
         sources::SourceMetadata,
     },
-    ytdlp::{probe_list_metadata, probe_list_tabs, stream_media_list, SourceListTabOption},
+    ytdlp::{probe_list_metadata, probe_list_tabs, stream_list_entries, SourceListTabOption},
 };
 
 const SMALL_LIST_THRESHOLD: u64 = 25;
@@ -175,33 +176,17 @@ async fn sync_media_item(
         }
         RefreshItemAgeDecision::Sync => {
             if let Some(media) = existing_media {
-                let mut download_media_id = None;
-                if media.media_path.is_none() {
-                    download_media_id = Some(media.id);
-                }
-
-                let mut media_update = MediaActiveModel {
+                let media_update = MediaActiveModel {
                     id: Set(media.id),
                     metadata: Set(Some(
                         serde_json::to_value(metadata.clone()).map_err(Error::msg)?,
                     )),
                     ..Default::default()
                 };
-
-                if let Some(media_path) = &media.media_path {
-                    if !ytdlp::media_directory().join(media_path).exists() {
-                        warn!(
-                            "{}: Media file not found for {} expected file in {}",
-                            source_uploader, metadata.title, media_path
-                        );
-                        media_update.media_path = Set(None);
-                        download_media_id = Some(media.id);
-                    }
-                }
                 crate::models::medias::Medias::update(media_update)
                     .exec(db)
                     .await?;
-                Ok(download_media_id)
+                media_needing_download(db, &media, source_uploader, &metadata.title).await
             } else {
                 let media_insert = MediaActiveModel {
                     source_id: Set(source_id),
@@ -216,6 +201,122 @@ async fn sync_media_item(
             }
         }
     }
+}
+
+/// Syncs a listed video that the database has, with its stored `metadata`.
+/// Returns the media id when the video needs a download.
+async fn sync_known_media(
+    db: &DatabaseConnection,
+    source_uploader: &str,
+    media: crate::models::_entities::medias::Model,
+    metadata: &MediaMetadata,
+    fetch_before_timestamp: i64,
+) -> Result<Option<i32>> {
+    match refresh_item_age_decision(Some(&media), metadata.timestamp, fetch_before_timestamp) {
+        RefreshItemAgeDecision::Skip => Ok(None),
+        RefreshItemAgeDecision::DeleteStaleUndownloaded => {
+            info!(
+                "{}: Removing stale undownloaded media {}",
+                source_uploader, metadata.title
+            );
+            media.delete(db).await?;
+            Ok(None)
+        }
+        RefreshItemAgeDecision::Sync => {
+            media_needing_download(db, &media, source_uploader, &metadata.title).await
+        }
+    }
+}
+
+/// Returns the id of `media` when it needs a download: it has no file, or
+/// its file is missing. Clears the stored path of a missing file.
+async fn media_needing_download(
+    db: &DatabaseConnection,
+    media: &crate::models::_entities::medias::Model,
+    source_uploader: &str,
+    title: &str,
+) -> Result<Option<i32>> {
+    let Some(media_path) = &media.media_path else {
+        return Ok(Some(media.id));
+    };
+    if ytdlp::media_directory().join(media_path).exists() {
+        return Ok(None);
+    }
+
+    warn!(
+        "{}: Media file not found for {} expected file in {}",
+        source_uploader, title, media_path
+    );
+    let media_update = MediaActiveModel {
+        id: Set(media.id),
+        media_path: Set(None),
+        ..Default::default()
+    };
+    crate::models::medias::Medias::update(media_update)
+        .exec(db)
+        .await?;
+    Ok(Some(media.id))
+}
+
+/// A listed video with the metadata that the scan uses.
+enum ListedVideo {
+    /// The database has the video. The scan uses the stored metadata and
+    /// does not read it again.
+    Known {
+        media: crate::models::_entities::medias::Model,
+        metadata: MediaMetadata,
+    },
+    /// The listing gave the metadata, or yt-dlp read it.
+    Read(MediaMetadata),
+}
+
+impl ListedVideo {
+    fn metadata(&self) -> &MediaMetadata {
+        match self {
+            Self::Known { metadata, .. } | Self::Read(metadata) => metadata,
+        }
+    }
+}
+
+/// A listed video whose metadata yt-dlp could not read.
+struct UnreadVideo {
+    url: String,
+    error: Error,
+}
+
+/// Gets the metadata of the listed `entry`. Reads it with yt-dlp only when
+/// the listing has no metadata and the database does not have the video.
+///
+/// Returns `Ok(Err(_))` when yt-dlp cannot read the video. That failure
+/// affects only this video.
+///
+/// # Errors
+///
+/// Returns an error if the database query fails.
+async fn read_listed_video(
+    db: &DatabaseConnection,
+    source_id: i32,
+    entry: ListEntry,
+) -> Result<std::result::Result<ListedVideo, UnreadVideo>> {
+    let url = match entry {
+        ListEntry::Resolved(metadata) => return Ok(Ok(ListedVideo::Read(metadata.into()))),
+        ListEntry::Unresolved { url, .. } => url,
+    };
+
+    // The database stores the `original_url` of a video. For a listed
+    // video, that is the listed URL, see `ListEntry::Unresolved`.
+    let known = find_existing_media(db, source_id, &url)
+        .await?
+        .and_then(|media| Some((media.get_metadata()?, media)));
+    if let Some((metadata, media)) = known {
+        return Ok(Ok(ListedVideo::Known { media, metadata }));
+    }
+
+    info!(%url, "Reading metadata of a listed video");
+    Ok(match ytdlp::fetch_video_metadata(&url).await {
+        Ok(metadata) => Ok(ListedVideo::Read(metadata.into())),
+        Err(error) => Err(UnreadVideo { url, error }),
+    })
 }
 
 async fn cleanup_out_of_window_media(
@@ -597,7 +698,8 @@ impl FetchSourceInfoWorker {
             .checked_sub_signed(chrono::Duration::days(i64::from(source.fetch_last_days)))
             .unwrap()
             .timestamp();
-        self.sync_media_list(&source, &probed, fetch_before_timestamp, task)
+        let unread_videos = self
+            .sync_media_list(&source, &probed, fetch_before_timestamp, task)
             .await?;
 
         task.update_status("Cleaning up old videos...".to_string());
@@ -618,54 +720,85 @@ impl FetchSourceInfoWorker {
             .exec(&self.ctx.db)
             .await?;
 
-        info!("{}: Finished source reindex", probed.metadata.uploader);
+        info!(
+            unread_videos,
+            "{}: Finished source reindex", probed.metadata.uploader
+        );
         Ok(())
     }
 
     /// Scans the media list of the source. Syncs each scanned item in the
     /// fetch window and queues the downloads that the items need.
+    ///
+    /// Returns the number of listed videos whose metadata yt-dlp could not
+    /// read. The scan skips such a video and continues.
     async fn sync_media_list(
         &self,
         source: &crate::models::_entities::sources::Model,
         probed: &ProbedSource,
         fetch_before_timestamp: i64,
         task: &ActiveTask,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let metadata = &probed.metadata;
         let mut cutoff = ScanCutoff::new(metadata, fetch_before_timestamp);
         let stream_order =
             stream_order_for(metadata.list_kind.as_ref(), metadata.list_order.as_ref());
-        let mut media_stream = stream_media_list(&probed.list_url, stream_order).await;
-        let mut media_count = 0;
+        let mut entries = stream_list_entries(&probed.list_url, stream_order).await;
+        let mut position = 0;
+        let mut unread_videos = 0;
 
-        while let Some(item) = media_stream.recv().await {
-            let item = item?;
-            media_count += 1;
-            task.update_status(format!("Processing video {} ({})", media_count, item.title));
-            info!(
-                "{}: Fetching media info for {}",
-                &metadata.uploader, &item.title
-            );
-            if cutoff.stops_at(media_count, item.timestamp) {
+        while let Some(entry) = entries.recv().await {
+            let entry = entry?;
+            position += 1;
+            task.update_status(format!(
+                "Processing video {position} ({})",
+                entry.title().unwrap_or("untitled")
+            ));
+            let video = match read_listed_video(&self.ctx.db, source.id, entry).await? {
+                Ok(video) => video,
+                Err(unread) => {
+                    warn!(
+                        "{}: Failed to read video {}: {}",
+                        &metadata.uploader, unread.url, unread.error
+                    );
+                    unread_videos += 1;
+                    continue;
+                }
+            };
+            if cutoff.stops_at(position, video.metadata().timestamp) {
                 break;
             }
 
             // Correctness lives in the age gate below; early stop is only a scan
             // optimization when list ordering is known or inferred.
-            let download_media_id = sync_media_item(
-                &self.ctx.db,
-                source.id,
-                &metadata.uploader,
-                item.into(),
-                fetch_before_timestamp,
-            )
-            .await?;
+            let download_media_id = match video {
+                ListedVideo::Known { media, metadata } => {
+                    sync_known_media(
+                        &self.ctx.db,
+                        &probed.metadata.uploader,
+                        media,
+                        &metadata,
+                        fetch_before_timestamp,
+                    )
+                    .await?
+                }
+                ListedVideo::Read(metadata) => {
+                    sync_media_item(
+                        &self.ctx.db,
+                        source.id,
+                        &probed.metadata.uploader,
+                        metadata,
+                        fetch_before_timestamp,
+                    )
+                    .await?
+                }
+            };
             if let Some(media_id) = download_media_id {
                 FetchMediaWorker::perform_later(&self.ctx, FetchMediaWorkerArgs { media_id })
                     .await?;
             }
         }
-        Ok(())
+        Ok(unread_videos)
     }
 }
 
@@ -714,14 +847,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        cleanup_out_of_window_media, sync_media_item, FetchSourceInfoWorker,
-        FetchSourceInfoWorkerArgs, RefreshCause, ScanCutoff,
+        cleanup_out_of_window_media, read_listed_video, sync_known_media, sync_media_item,
+        FetchSourceInfoWorker, FetchSourceInfoWorkerArgs, ListedVideo, RefreshCause, ScanCutoff,
     };
     use crate::{
         app::App,
         models::{_entities, sources::SourceMetadata},
         workers::refresh_queue::{RefreshQueue, ServedBy},
-        ytdlp::{SourceListKind, SourceListOrder},
+        ytdlp::{ListEntry, SourceListKind, SourceListOrder},
     };
     use loco_rs::testing::prelude::*;
     use loco_rs::{app::AppContext, bgworker::BackgroundWorker};
@@ -773,6 +906,16 @@ mod tests {
         let metadata = list_metadata(None, None);
 
         assert_eq!(stop_position(&metadata, [900, 800, 700, 600]), Some(2));
+    }
+
+    #[test]
+    fn scan_infers_order_from_first_two_items_with_timestamps() {
+        let metadata = list_metadata(None, None);
+        let mut cutoff = ScanCutoff::new(&metadata, FETCH_BEFORE);
+
+        // Position 1 is a video that the scan could not read.
+        assert!(!cutoff.stops_at(2, 900));
+        assert!(cutoff.stops_at(3, 800));
     }
 
     #[test]
@@ -894,6 +1037,72 @@ mod tests {
             .admit(source.id, ServedBy::WaitingJob)
             .expect("no refresh of the source waits");
         assert!(request_merges(&boot.app_context, source.id, RefreshCause::SourceSaved).await);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn listed_video_in_database_is_not_read_again() {
+        let boot = boot_test_with_create_db::<App>().await.unwrap();
+        let source = insert_source(&boot.app_context).await;
+        let url = "https://www.youtube.com/watch?v=known";
+        insert_media(
+            &boot.app_context,
+            source.id,
+            &media_metadata(url, "Known", 1_500),
+            Some("Uploader/known.mkv"),
+        )
+        .await;
+
+        // The test environment has no yt-dlp, so a read would fail.
+        let video = read_listed_video(
+            &boot.app_context.db,
+            source.id,
+            ListEntry::Unresolved {
+                url: url.to_string(),
+                title: Some("Known".to_string()),
+            },
+        )
+        .await
+        .expect("the database query must succeed");
+
+        let Ok(ListedVideo::Known { metadata, .. }) = video else {
+            panic!("the video must be known");
+        };
+        assert_eq!(metadata.timestamp, 1_500);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn known_media_without_file_requests_download() {
+        let boot = boot_test_with_create_db::<App>().await.unwrap();
+        let source = insert_source(&boot.app_context).await;
+        let metadata = media_metadata("https://www.youtube.com/watch?v=lost", "Lost", 1_500);
+        let media = insert_media(
+            &boot.app_context,
+            source.id,
+            &metadata,
+            Some("Uploader/missing-file.mkv"),
+        )
+        .await;
+        let media_id = media.id;
+
+        let download = sync_known_media(
+            &boot.app_context.db,
+            "Uploader",
+            media,
+            &metadata,
+            FETCH_BEFORE,
+        )
+        .await
+        .expect("sync must succeed");
+
+        assert_eq!(download, Some(media_id));
+        let stored = _entities::medias::Entity::find_by_id(media_id)
+            .one(&boot.app_context.db)
+            .await
+            .expect("query must succeed")
+            .expect("media must stay");
+        assert_eq!(stored.media_path, None);
     }
 
     #[tokio::test]

@@ -158,7 +158,7 @@ async fn update_binary_atomically(installed: &Path) -> Result<String> {
     Ok(stdout.lines().last().unwrap_or_default().to_string())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct VideoMetadata {
     pub title: String,
     pub description: Option<String>,
@@ -303,36 +303,37 @@ fn parse_stdout_json<T: DeserializeOwned>(output: &Output) -> Result<T> {
     })
 }
 
-/// Downloads metadata for the last video from given URL
+/// Reads the metadata of the video at `url`. Downloads no media.
+///
+/// `--flat-playlist` keeps the run short when `url` is a list: yt-dlp then
+/// prints the list entries without their metadata, and the result is an
+/// error.
 ///
 /// # Errors
 ///
-/// Returns error if download fails or response parsing fails
+/// Returns an error if yt-dlp cannot start, or if it prints no metadata of
+/// one video. The error states the `ERROR:` lines of yt-dlp.
 ///
 /// # Note
 ///
-/// This function does not acquire the concurrency semaphore. The caller
-/// must ensure proper concurrency control (typically via `ActiveTask`).
-pub async fn download_last_video_metadata(url: &str) -> Result<VideoMetadata> {
+/// This function does not acquire a task slot. The caller must ensure
+/// proper concurrency control (typically via `ActiveTask`).
+pub async fn fetch_video_metadata(url: &str) -> Result<VideoMetadata> {
+    // `--dump-json` gives the file name that `VideoMetadata` needs.
+    // `--dump-single-json` gives no file name.
     let output = Command::new(yt_dlp_path())
         .arg("--dump-json")
+        .arg("--flat-playlist")
         .arg("-t")
         .arg("sleep")
-        .arg("--max-downloads=1")
         .arg("--simulate")
         .arg(url)
+        .kill_on_drop(true)
         .output()
         .await?;
 
-    ytdlp_debug::log_ytdlp_json(
-        "download_last_video_metadata",
-        &output.stdout,
-        Some(url),
-        None,
-    )
-    .await;
-    let video_metadata: VideoMetadata = parse_stdout_json(&output)?;
-    Ok(video_metadata)
+    ytdlp_debug::log_ytdlp_json("fetch_video_metadata", &output.stdout, Some(url), None).await;
+    parse_stdout_json(&output)
 }
 
 /// Probes list metadata for the given URL.
@@ -516,59 +517,104 @@ fn parse_upload_date(value: &str) -> Option<i64> {
     value.parse::<i64>().ok()
 }
 
-/// Streams media list from a given URL
-///
-/// # Note
-///
-/// The returned stream yields `Ok(VideoMetadata)` entries. If yt-dlp cannot
-/// start, exits non-zero, or produces zero items, a single `Err` is sent
-/// before closing the channel. The error states the exit status and the last
-/// `ERROR:` lines of yt-dlp.
-///
-/// # Note
-///
-/// This function does not acquire the concurrency semaphore. The caller
-/// must ensure proper concurrency control (typically via `ActiveTask`).
-pub async fn stream_media_list(
-    url: &str,
-    order: MediaListOrder,
-) -> tokio::sync::mpsc::Receiver<Result<VideoMetadata>> {
-    stream_media_list_from(yt_dlp_path(), url, order)
+/// An entry of a flat media listing.
+#[derive(Debug)]
+pub enum ListEntry {
+    /// The listing names the video only. [`fetch_video_metadata`] reads its
+    /// metadata. `url` is also the `original_url` of that metadata.
+    Unresolved { url: String, title: Option<String> },
+    /// The extractor gave the metadata of the video in the listing.
+    Resolved(VideoMetadata),
 }
 
-/// Runs [`stream_media_list`] with the yt-dlp binary at `binary`.
-fn stream_media_list_from(
-    binary: PathBuf,
+impl ListEntry {
+    /// Returns the title of the video, when the listing gives one.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        match self {
+            Self::Unresolved { title, .. } => title.as_deref(),
+            Self::Resolved(metadata) => Some(&metadata.title),
+        }
+    }
+}
+
+/// The fields of a flat listing entry that tell how to read the entry.
+#[derive(Deserialize)]
+struct ListEntryHeader {
+    #[serde(rename = "_type")]
+    kind: Option<String>,
+    url: Option<String>,
+    title: Option<String>,
+}
+
+/// Parses one JSON line of a flat listing.
+fn parse_list_entry(line: &str) -> serde_json::Result<ListEntry> {
+    let header: ListEntryHeader = serde_json::from_str(line)?;
+    match (header.kind.as_deref(), header.url) {
+        (Some("url" | "url_transparent"), Some(url)) => Ok(ListEntry::Unresolved {
+            url,
+            title: header.title,
+        }),
+        _ => serde_json::from_str(line).map(ListEntry::Resolved),
+    }
+}
+
+/// Streams the entries of the media list at `url`.
+///
+/// The listing is flat: yt-dlp reads the list pages, but it does not read
+/// the metadata of each video. Thus a large list takes seconds, and a
+/// failure of one video does not stop the listing.
+///
+/// # Note
+///
+/// If yt-dlp cannot start, exits non-zero, or lists zero entries, a single
+/// `Err` is sent before closing the channel. The error states the exit
+/// status and the last `ERROR:` lines of yt-dlp. When the receiver is
+/// dropped, yt-dlp is stopped.
+///
+/// This function does not acquire a task slot. The caller must ensure
+/// proper concurrency control (typically via `ActiveTask`).
+pub async fn stream_list_entries(
     url: &str,
     order: MediaListOrder,
-) -> tokio::sync::mpsc::Receiver<Result<VideoMetadata>> {
+) -> tokio::sync::mpsc::Receiver<Result<ListEntry>> {
+    let binary = yt_dlp_path();
+    let spawned = Command::new(&binary)
+        .process_group(0)
+        .arg("--dump-json")
+        .arg("--flat-playlist")
+        .arg("--simulate")
+        .arg("-t")
+        .arg("sleep")
+        .args(match order {
+            MediaListOrder::Original => &[][..],
+            MediaListOrder::Reverse => &["-I", "::-1"][..],
+        })
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| Error::string(&format!("Failed to start {}: {error}", binary.display())));
+    stream_entries_of(spawned, url.to_string())
+}
+
+/// Sends the entries that the `spawned` listing of `url` prints. See
+/// [`stream_list_entries`].
+fn stream_entries_of(
+    spawned: Result<tokio::process::Child>,
+    url: String,
+) -> tokio::sync::mpsc::Receiver<Result<ListEntry>> {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let url = url.to_string();
     tokio::spawn(async move {
-        let spawned = Command::new(&binary)
-            .process_group(0)
-            .arg("--dump-json")
-            .arg("--simulate")
-            .arg("-t")
-            .arg("sleep")
-            .args(match order {
-                MediaListOrder::Original => &[][..],
-                MediaListOrder::Reverse => &["-I", "::-1"][..],
-            })
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
         let mut cmd = match spawned {
             Ok(child) => child,
             Err(error) => {
                 // The receiver treats a closed channel as the end of the list,
                 // so a start failure must arrive as an `Err` item. A send fails
                 // only when the receiver is gone, and then nobody needs it.
-                let message = format!("Failed to start {}: {error}", binary.display());
-                let _ = tx.send(Err(Error::string(&message))).await;
+                let _ = tx.send(Err(error)).await;
                 return;
             }
         };
@@ -590,15 +636,15 @@ fn stream_media_list_from(
                             if line.is_empty() {
                                 continue;
                             }
-                            ytdlp_debug::log_ytdlp_line("stream_media_list", &line, Some(&url), None).await;
-                            let video_metadata = match serde_json::from_str::<VideoMetadata>(&line) {
-                                Ok(metadata) => metadata,
+                            ytdlp_debug::log_ytdlp_line("stream_list_entries", &line, Some(&url), None).await;
+                            let entry = match parse_list_entry(&line) {
+                                Ok(entry) => entry,
                                 Err(err) => {
                                     warn!(error = %err, "failed to parse yt-dlp JSON line");
                                     continue;
                                 }
                             };
-                            if tx.send(Ok(video_metadata)).await.is_err() || tx.is_closed() {
+                            if tx.send(Ok(entry)).await.is_err() || tx.is_closed() {
                                 // Receiver was dropped, terminate the command
                                 if let Err(err) = cmd.terminate_wait().await {
                                     warn!(error = %err, "failed to terminate yt-dlp");
@@ -622,7 +668,7 @@ fn stream_media_list_from(
                             if line.is_empty() {
                                 continue;
                             }
-                            ytdlp_debug::log_ytdlp_line("stream_media_list_stderr", &line, Some(&url), None).await;
+                            ytdlp_debug::log_ytdlp_line("stream_list_entries_stderr", &line, Some(&url), None).await;
                             error_lines.record(line);
                         }
                         Ok(None) => {
@@ -660,8 +706,9 @@ fn stream_should_fail(exit_success: bool, items_emitted: usize) -> bool {
 struct RecentErrorLines(VecDeque<String>);
 
 impl RecentErrorLines {
-    /// A long list can report one error for each unavailable entry, so only
-    /// the last lines are kept. They include the error that ended the run.
+    /// An extractor that resolves the entries in a flat listing can report
+    /// one error for each unavailable entry, so only the last lines are
+    /// kept. They include the error that ended the run.
     const KEPT: usize = 5;
 
     /// Keeps `stderr_line` when it is an `ERROR:` line.
@@ -776,10 +823,11 @@ pub async fn download_media(
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_list_order, extract_list_tabs, flatten_probe_entries, parse_stdout_json,
-        stream_media_list_from, stream_should_fail, update_binary_atomically, MediaListOrder,
-        ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder, SourceListTabOption,
+        detect_list_order, extract_list_tabs, flatten_probe_entries, parse_list_entry,
+        parse_stdout_json, stream_entries_of, stream_should_fail, update_binary_atomically,
+        ListEntry, ProbeEntry, ProbeOutput, RecentErrorLines, SourceListOrder, SourceListTabOption,
     };
+    use loco_rs::Error;
     use serial_test::serial;
     use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
     use std::path::{Path, PathBuf};
@@ -809,33 +857,27 @@ mod tests {
             .expect("script should be made executable");
     }
 
-    // The tests below start processes, so they are serial. A process start in
-    // a parallel test can inherit the write handle of a new script for a
-    // moment, and then the start of that script fails.
     #[tokio::test]
-    #[serial]
-    async fn stream_media_list_reports_start_failure_as_error() {
-        let scratch = ScratchDir::new();
-        let missing_binary = scratch.0.join("yt-dlp");
+    async fn list_stream_reports_start_failure_as_error() {
+        let start_failure = Err(Error::string("Failed to start libs/yt-dlp: not found"));
 
-        let mut stream = stream_media_list_from(
-            missing_binary,
-            "https://example.com/list",
-            MediaListOrder::Original,
-        );
+        let mut stream = stream_entries_of(start_failure, "https://example.com/list".to_string());
         let item = stream
             .recv()
             .await
             .expect("a start failure must arrive as an item");
 
-        let error = item.err().expect("the item must be an error").to_string();
-        assert!(error.starts_with("Failed to start "), "{error}");
+        let error = item.expect_err("the item must be an error").to_string();
+        assert_eq!(error, "Failed to start libs/yt-dlp: not found");
         assert!(
             stream.recv().await.is_none(),
             "the stream must end after the error"
         );
     }
 
+    // The tests below start processes, so they are serial. A process start in
+    // a parallel test can inherit the write handle of a new script for a
+    // moment, and then the start of that script fails.
     #[tokio::test]
     #[serial]
     async fn failed_update_keeps_installed_binary() {
@@ -890,6 +932,43 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&version.stdout), "2026.08.19\n");
         assert!(!installed.with_extension("staged").exists());
+    }
+
+    #[test]
+    fn parse_list_entry_reads_unresolved_youtube_entry() {
+        let line = r#"{"_type": "url", "ie_key": "Youtube", "id": "jfjyx1GvrJk",
+            "url": "https://www.youtube.com/watch?v=jfjyx1GvrJk",
+            "title": "Forget Thermal Paste!", "timestamp": null, "duration": null}"#;
+
+        let entry = parse_list_entry(line).expect("the entry must parse");
+
+        let ListEntry::Unresolved { url, title } = entry else {
+            panic!("a url entry must be unresolved: {entry:?}");
+        };
+        assert_eq!(url, "https://www.youtube.com/watch?v=jfjyx1GvrJk");
+        assert_eq!(title.as_deref(), Some("Forget Thermal Paste!"));
+    }
+
+    #[test]
+    fn parse_list_entry_reads_resolved_video() {
+        let line = r#"{"_type": "video", "title": "Clip", "description": null,
+            "duration": 705, "uploader": "GreatScott!", "extractor_key": "Youtube",
+            "original_url": "https://www.youtube.com/watch?v=jfjyx1GvrJk",
+            "timestamp": 1791730249, "filename": "Clip [jfjyx1GvrJk].webm"}"#;
+
+        let entry = parse_list_entry(line).expect("the entry must parse");
+
+        let ListEntry::Resolved(metadata) = entry else {
+            panic!("a video entry must be resolved: {entry:?}");
+        };
+        assert_eq!(metadata.timestamp, 1_791_730_249);
+    }
+
+    #[test]
+    fn parse_list_entry_rejects_incomplete_video() {
+        let line = r#"{"_type": "video", "title": "Clip"}"#;
+
+        assert!(parse_list_entry(line).is_err());
     }
 
     fn finished_run(exit_code: i32, stdout: &str, stderr: &str) -> Output {
