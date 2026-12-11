@@ -288,6 +288,23 @@ impl ListedVideo {
             Self::Known { metadata, .. } | Self::Read(metadata) => metadata,
         }
     }
+
+    async fn sync(
+        self,
+        db: &DatabaseConnection,
+        source_id: i32,
+        uploader: &str,
+        fetch_before_timestamp: i64,
+    ) -> Result<Option<i32>> {
+        match self {
+            Self::Known { media, metadata } => {
+                sync_known_media(db, uploader, media, &metadata, fetch_before_timestamp).await
+            }
+            Self::Read(metadata) => {
+                sync_media_item(db, source_id, uploader, metadata, fetch_before_timestamp).await
+            }
+        }
+    }
 }
 
 /// A listed video whose metadata yt-dlp could not read.
@@ -735,16 +752,27 @@ impl FetchSourceInfoWorker {
             .await?;
 
         task.update_status("Cleaning up old videos...".to_string());
-        cleanup_out_of_window_media(
-            &self.ctx.db,
+        self.finish_refresh(
             source.id,
-            fetch_before_timestamp,
             &probed.metadata.uploader,
+            fetch_before_timestamp,
+            unread_videos,
         )
-        .await?;
+        .await
+    }
+
+    async fn finish_refresh(
+        &self,
+        source_id: i32,
+        uploader: &str,
+        fetch_before_timestamp: i64,
+        unread_videos: usize,
+    ) -> Result<usize> {
+        cleanup_out_of_window_media(&self.ctx.db, source_id, fetch_before_timestamp, uploader)
+            .await?;
 
         let source_update = SourceActiveModel {
-            id: Set(source.id),
+            id: Set(source_id),
             last_refreshed_at: Set(Some(chrono::Utc::now())),
             ..Default::default()
         };
@@ -752,10 +780,7 @@ impl FetchSourceInfoWorker {
             .exec(&self.ctx.db)
             .await?;
 
-        info!(
-            unread_videos,
-            "{}: Finished source reindex", probed.metadata.uploader
-        );
+        info!(unread_videos, "{uploader}: Finished source reindex");
         Ok(unread_videos)
     }
 
@@ -801,30 +826,14 @@ impl FetchSourceInfoWorker {
                 break;
             }
 
-            // Correctness lives in the age gate below; early stop is only a scan
-            // optimization when list ordering is known or inferred.
-            let download_media_id = match video {
-                ListedVideo::Known { media, metadata } => {
-                    sync_known_media(
-                        &self.ctx.db,
-                        &probed.metadata.uploader,
-                        media,
-                        &metadata,
-                        fetch_before_timestamp,
-                    )
-                    .await?
-                }
-                ListedVideo::Read(metadata) => {
-                    sync_media_item(
-                        &self.ctx.db,
-                        source.id,
-                        &probed.metadata.uploader,
-                        metadata,
-                        fetch_before_timestamp,
-                    )
-                    .await?
-                }
-            };
+            let download_media_id = video
+                .sync(
+                    &self.ctx.db,
+                    source.id,
+                    &metadata.uploader,
+                    fetch_before_timestamp,
+                )
+                .await?;
             if let Some(media_id) = download_media_id {
                 FetchMediaWorker::perform_later(&self.ctx, FetchMediaWorkerArgs { media_id })
                     .await?;
