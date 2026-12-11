@@ -28,6 +28,7 @@ use crate::{
 };
 
 const SMALL_LIST_THRESHOLD: u64 = 25;
+const MAX_CONSECUTIVE_UNREAD: usize = 5;
 
 // A retry reads the videos that a refresh could not read. Three retries five
 // minutes apart cover a short failure, for example a rate limit. A longer
@@ -542,6 +543,8 @@ async fn update_source_metadata(
 
 /// Decides where the scan of a source list stops.
 ///
+/// Unreadable videos have no timestamp for the age check.
+///
 /// The scan reads a small list to its end. In other lists, it stops at the
 /// first item before the fetch window, but only when the stream yields the
 /// newest items first. The scan knows that from one of these:
@@ -554,6 +557,7 @@ async fn update_source_metadata(
 /// most [`SMALL_LIST_THRESHOLD`] items of a small list before it can stop.
 struct ScanCutoff {
     fetch_before_timestamp: i64,
+    consecutive_unread: usize,
     small_list: bool,
     saw_item_in_window: bool,
     order: OrderEvidence,
@@ -576,6 +580,7 @@ impl ScanCutoff {
     fn new(metadata: &SourceMetadata, fetch_before_timestamp: i64) -> Self {
         Self {
             fetch_before_timestamp,
+            consecutive_unread: 0,
             small_list: is_small_list(metadata.list_kind.as_ref(), metadata.list_count),
             saw_item_in_window: false,
             order: if metadata.list_order.is_some() {
@@ -586,12 +591,18 @@ impl ScanCutoff {
         }
     }
 
+    fn record_unread_and_check_limit(&mut self) -> bool {
+        self.consecutive_unread += 1;
+        self.consecutive_unread >= MAX_CONSECUTIVE_UNREAD
+    }
+
     /// Records the item at 1-based `position` in the stream. Returns
     /// whether the scan stops before this item.
     ///
     /// Call it only for items with a known timestamp. A skipped position
     /// does not change the order inference.
     fn stops_at(&mut self, position: u64, timestamp: i64) -> bool {
+        self.consecutive_unread = 0;
         self.infer_order(timestamp);
         if timestamp >= self.fetch_before_timestamp {
             self.saw_item_in_window = true;
@@ -732,9 +743,9 @@ impl FetchSourceInfoWorker {
     ///
     /// Returns the number of listed videos whose metadata yt-dlp could not
     /// read.
-    async fn refresh(&self, source_id: i32, task: &ActiveTask) -> Result<usize> {
+    async fn refresh(&self, args: &FetchSourceInfoWorkerArgs, task: &ActiveTask) -> Result<usize> {
         // Requests merged into this job can have changed the source while it waited.
-        let Some(source) = find_source(&self.ctx.db, source_id).await? else {
+        let Some(source) = find_source(&self.ctx.db, args.source_id).await? else {
             return Ok(0);
         };
         info!("Fetching source info for {}", source.url);
@@ -748,7 +759,7 @@ impl FetchSourceInfoWorker {
             .unwrap()
             .timestamp();
         let unread_videos = self
-            .sync_media_list(&source, &probed, fetch_before_timestamp, task)
+            .sync_media_list(args, &probed, fetch_before_timestamp, task)
             .await?;
 
         task.update_status("Cleaning up old videos...".to_string());
@@ -788,10 +799,10 @@ impl FetchSourceInfoWorker {
     /// fetch window and queues the downloads that the items need.
     ///
     /// Returns the number of listed videos whose metadata yt-dlp could not
-    /// read. The scan skips such a video and continues.
+    /// read.
     async fn sync_media_list(
         &self,
-        source: &crate::models::_entities::sources::Model,
+        args: &FetchSourceInfoWorkerArgs,
         probed: &ProbedSource,
         fetch_before_timestamp: i64,
         task: &ActiveTask,
@@ -811,13 +822,10 @@ impl FetchSourceInfoWorker {
                 "Processing video {position} ({})",
                 entry.title().unwrap_or("untitled")
             ));
-            let video = match read_listed_video(&self.ctx.db, source.id, entry).await? {
+            let video = match read_listed_video(&self.ctx.db, args.source_id, entry).await? {
                 Ok(video) => video,
                 Err(unread) => {
-                    warn!(
-                        "{}: Failed to read video {}: {}",
-                        &metadata.uploader, unread.url, unread.error
-                    );
+                    self.handle_unread_video(args, &metadata.uploader, &mut cutoff, &unread)?;
                     unread_videos += 1;
                     continue;
                 }
@@ -829,7 +837,7 @@ impl FetchSourceInfoWorker {
             let download_media_id = video
                 .sync(
                     &self.ctx.db,
-                    source.id,
+                    args.source_id,
                     &metadata.uploader,
                     fetch_before_timestamp,
                 )
@@ -840,6 +848,27 @@ impl FetchSourceInfoWorker {
             }
         }
         Ok(unread_videos)
+    }
+
+    fn handle_unread_video(
+        &self,
+        args: &FetchSourceInfoWorkerArgs,
+        uploader: &str,
+        cutoff: &mut ScanCutoff,
+        unread: &UnreadVideo,
+    ) -> Result<()> {
+        warn!(
+            "{uploader}: Failed to read video {}: {}",
+            unread.url, unread.error
+        );
+        if cutoff.record_unread_and_check_limit() {
+            self.schedule_video_retry(args.source_id, args.cause);
+            return Err(Error::Message(format!(
+                "{uploader}: Failed to read {MAX_CONSECUTIVE_UNREAD} consecutive videos: {}",
+                unread.error
+            )));
+        }
+        Ok(())
     }
 
     /// Requests a refresh of the source after [`VIDEO_RETRY_DELAY`], so that
@@ -907,7 +936,7 @@ impl BackgroundWorker<FetchSourceInfoWorkerArgs> for FetchSourceInfoWorker {
         let task = queued.start(ytdlp::ytdlp_concurrency()).await;
         let _running = turn.start();
 
-        match self.refresh(args.source_id, &task).await {
+        match self.refresh(&args, &task).await {
             Ok(unread_videos) => {
                 // The listing worked, so the refresh succeeded. Only the
                 // unread videos need another attempt.
@@ -998,8 +1027,24 @@ mod tests {
         let mut cutoff = ScanCutoff::new(&metadata, FETCH_BEFORE);
 
         // Position 1 is a video that the scan could not read.
+        assert!(!cutoff.record_unread_and_check_limit());
         assert!(!cutoff.stops_at(2, 900));
         assert!(cutoff.stops_at(3, 800));
+    }
+
+    #[test]
+    fn scan_fails_only_after_five_consecutive_unreadable_videos() {
+        let metadata = list_metadata(Some(11), Some(SourceListOrder::NewestFirst));
+        let mut cutoff = ScanCutoff::new(&metadata, FETCH_BEFORE);
+
+        for _ in 0..4 {
+            assert!(!cutoff.record_unread_and_check_limit());
+        }
+        assert!(!cutoff.stops_at(5, 1_200));
+        for _ in 0..4 {
+            assert!(!cutoff.record_unread_and_check_limit());
+        }
+        assert!(cutoff.record_unread_and_check_limit());
     }
 
     #[test]
